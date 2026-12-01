@@ -16,13 +16,9 @@
         <polyline points="2 17 12 22 22 17"></polyline>
         <polyline points="2 12 12 17 22 12"></polyline>
       </svg>
-      <div class="titlebar-title">NEXUS<span>LAN</span> <small>// P2P GAMING</small></div>
+      <div class="titlebar-title">NEXUS<span>LAN</span> <small id="titlebarAppVersion">// v...</small></div>
     </div>
     <div class="titlebar-controls" style="--wails-draggable:no-drag;">
-      <button class="titlebar-update-btn hidden" id="btnTitlebarUpdate" title="Actualización de NexusLAN disponible">
-        <span class="update-pill-dot"></span>
-        <span id="titlebarUpdateLabel">NUEVA VERSIÓN</span>
-      </button>
       <button class="titlebar-console-btn" id="btnTitlebarConsole" title="Abrir Consola Técnica">
         <span class="live-pulse-dot"></span>
         <span class="btn-prompt">&gt;_</span> CONSOLA
@@ -576,16 +572,15 @@
       </div>
     </div>
 
-    <!-- Modal: Auto-Updater estilo Discord -->
+    <!-- Modal: Auto-Updater obligatorio -->
     <div id="modalUpdateBackdrop" class="cyber-modal-backdrop">
       <div class="cyber-modal-card update-modal-card" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
         <div class="modal-top-accent"></div>
         <div class="modal-header-row">
           <div class="modal-alert-badge cyan">
             <span class="pulse-warning-dot"></span>
-            ACTUALIZACIÓN DISPONIBLE
+            ACTUALIZACIÓN OBLIGATORIA
           </div>
-          <button type="button" class="modal-close-icon" id="btnCloseUpdateModal" title="Cerrar">&times;</button>
         </div>
 
         <h3 class="modal-title" id="updateModalTitle">Nueva versión de NexusLAN lista</h3>
@@ -615,9 +610,7 @@
         <div class="update-error-box hidden" id="updateErrorBox"></div>
 
         <div class="modal-footer-actions update-footer-actions">
-          <button type="button" class="btn-modal-link hidden" id="btnOpenReleasePage">Ver en GitHub &#8599;</button>
           <div class="update-footer-buttons">
-            <button type="button" class="btn-modal-cancel" id="btnUpdateLater">MÁS TARDE</button>
             <button type="button" class="btn-modal-confirm" id="btnUpdateNow">ACTUALIZAR AHORA</button>
           </div>
         </div>

@@ -36,6 +36,8 @@ var (
 	procSetForegroundWindow = modUser32.NewProc("SetForegroundWindow")
 	procDestroyMenu        = modUser32.NewProc("DestroyMenu")
 	procGetCursorPos       = modUser32.NewProc("GetCursorPos")
+	procFindWindowW        = modUser32.NewProc("FindWindowW")
+	procSendMessageW       = modUser32.NewProc("SendMessageW")
 
 	procShellNotifyIconW   = modShell32.NewProc("Shell_NotifyIconW")
 	procExtractIconExW     = modShell32.NewProc("ExtractIconExW")
@@ -53,6 +55,10 @@ const (
 
 	WM_DESTROY     = 0x0002
 	WM_CLOSE       = 0x0010
+	WM_SETICON     = 0x0080
+	ICON_SMALL     = 0
+	ICON_BIG       = 1
+	ICON_SMALL2    = 2
 	WM_USER        = 0x0400
 	WM_TRAYICON    = WM_USER + 101
 	WM_COMMAND     = 0x0111
@@ -182,6 +188,10 @@ func (tm *TrayManager) messageLoopWorker() {
 	tm.hIcon = windows.Handle(hSmall)
 	tm.ownsSmallIcon = ownsSmall
 	tm.mu.Unlock()
+
+	if hLarge != 0 || hSmall != 0 {
+		go applyMainWindowIcon("NexusLAN - ExitNode & Gaming VPN", hLarge, hSmall)
+	}
 
 	hInstance, _, _ := procGetModuleHandleW.Call(0)
 	classNameStr := fmt.Sprintf("NexusLANTrayClass_%d", time.Now().UnixNano())
@@ -391,5 +401,32 @@ func (tm *TrayManager) Destroy() {
 			case <-time.After(1 * time.Second):
 			}
 		}
+	}
+}
+
+// applyMainWindowIcon explicitly sets ICON_BIG, ICON_SMALL, and ICON_SMALL2 on the Wails main window
+// so Alt+Tab and Windows Taskbar thumbnail headers always display the NexusLAN icon.
+func applyMainWindowIcon(windowTitle string, hLarge, hSmall uintptr) {
+	titlePtr, err := syscall.UTF16PtrFromString(windowTitle)
+	if err != nil {
+		return
+	}
+	for attempt := 0; attempt < 20; attempt++ {
+		hWnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
+		if hWnd != 0 {
+			if hLarge != 0 {
+				procSendMessageW.Call(hWnd, WM_SETICON, ICON_BIG, hLarge)
+			}
+			smallHandle := hSmall
+			if smallHandle == 0 {
+				smallHandle = hLarge
+			}
+			if smallHandle != 0 {
+				procSendMessageW.Call(hWnd, WM_SETICON, ICON_SMALL, smallHandle)
+				procSendMessageW.Call(hWnd, WM_SETICON, ICON_SMALL2, smallHandle)
+			}
+			return
+		}
+		time.Sleep(150 * time.Millisecond)
 	}
 }

@@ -22,7 +22,7 @@ import (
 
 const (
 	// CurrentVersion is the compiled NexusLAN application version.
-	CurrentVersion = "2.0.1"
+	CurrentVersion = "2.0.2"
 
 	// GitHubOwner and GitHubRepo point to the GitHub repository used for Releases auto-update.
 	// Update these constants if the repository is moved or renamed before publishing a release.

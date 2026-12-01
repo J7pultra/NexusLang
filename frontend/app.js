@@ -1809,10 +1809,9 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 // ========================================================
-// AUTO-UPDATER (DISCORD-STYLE GITHUB RELEASES MODAL)
+// AUTO-UPDATER OBLIGATORIO Y VERSIÓN EN BARRA SUPERIOR
 // ========================================================
 let pendingUpdateInfo = null;
-let dismissedUpdateVersion = null;
 let updateInFlight = false;
 
 function formatMegaBytes(bytes) {
@@ -1820,51 +1819,26 @@ function formatMegaBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function loadInstalledAppVersion() {
+  const versionEl = document.getElementById('titlebarAppVersion');
+  if (!versionEl || !window.go?.main?.App?.GetAppVersion) return;
+  window.go.main.App.GetAppVersion().then(ver => {
+    if (ver) {
+      versionEl.textContent = `// v${String(ver).replace(/^v/i, '')}`;
+    }
+  }).catch(() => {});
+}
+
 function setupUpdateModalEvents() {
-  const btnPill = document.getElementById('btnTitlebarUpdate');
-  const backdrop = document.getElementById('modalUpdateBackdrop');
-  const btnClose = document.getElementById('btnCloseUpdateModal');
-  const btnLater = document.getElementById('btnUpdateLater');
+  loadInstalledAppVersion();
+
   const btnNow = document.getElementById('btnUpdateNow');
-  const btnOpenRelease = document.getElementById('btnOpenReleasePage');
-
-  if (btnPill) {
-    btnPill.addEventListener('click', () => {
-      if (pendingUpdateInfo && pendingUpdateInfo.available) {
-        openUpdateModal(pendingUpdateInfo);
-      }
-    });
-  }
-
-  if (btnLater) {
-    btnLater.addEventListener('click', closeUpdateModal);
-  }
-  if (btnClose) {
-    btnClose.addEventListener('click', closeUpdateModal);
-  }
-  if (backdrop) {
-    backdrop.addEventListener('click', (e) => {
-      if (e.target.id === 'modalUpdateBackdrop') {
-        closeUpdateModal();
-      }
-    });
-  }
-
-  if (btnOpenRelease) {
-    btnOpenRelease.addEventListener('click', () => {
-      if (pendingUpdateInfo?.releaseUrl && window.go?.main?.App?.OpenReleaseURL) {
-        window.go.main.App.OpenReleaseURL(pendingUpdateInfo.releaseUrl);
-      }
-    });
-  }
-
   if (btnNow) {
     btnNow.addEventListener('click', async () => {
       if (!window.go?.main?.App?.StartAutoUpdate || updateInFlight) return;
       updateInFlight = true;
       btnNow.disabled = true;
       btnNow.textContent = 'ACTUALIZANDO...';
-      if (btnLater) btnLater.disabled = true;
 
       const errBox = document.getElementById('updateErrorBox');
       const progressWrap = document.getElementById('updateProgressWrap');
@@ -1883,7 +1857,6 @@ function setupUpdateModalEvents() {
         updateInFlight = false;
         btnNow.disabled = false;
         btnNow.textContent = 'REINTENTAR';
-        if (btnLater) btnLater.disabled = false;
         if (errBox) {
           errBox.textContent = (err && err.message) ? err.message : String(err || 'Error desconocido al actualizar');
           errBox.classList.remove('hidden');
@@ -1896,19 +1869,7 @@ function setupUpdateModalEvents() {
 function onUpdateAvailable(info) {
   if (!info || !info.available) return;
   pendingUpdateInfo = info;
-
-  const pillBtn = document.getElementById('btnTitlebarUpdate');
-  const pillLabel = document.getElementById('titlebarUpdateLabel');
-  if (pillLabel) {
-    pillLabel.textContent = `ACTUALIZAR v${info.latestVersion}`;
-  }
-  if (pillBtn) {
-    pillBtn.classList.remove('hidden');
-  }
-
-  if (dismissedUpdateVersion !== info.latestVersion) {
-    openUpdateModal(info);
-  }
+  openUpdateModal(info);
 }
 
 function openUpdateModal(info) {
@@ -1919,7 +1880,6 @@ function openUpdateModal(info) {
   const latEl = document.getElementById('updateLatestVer');
   const sizeEl = document.getElementById('updateAssetSize');
   const notesEl = document.getElementById('updateReleaseNotes');
-  const releaseBtn = document.getElementById('btnOpenReleasePage');
 
   if (curEl) curEl.textContent = `v${info.currentVersion || '2.0.0'}`;
   if (latEl) latEl.textContent = `v${info.latestVersion || ''}`;
@@ -1932,25 +1892,8 @@ function openUpdateModal(info) {
       ? info.releaseNotes
       : 'Mejoras de rendimiento, estabilidad y correcciones en NexusLAN.';
   }
-  if (releaseBtn) {
-    if (info.releaseUrl && info.releaseUrl.startsWith('https://github.com/')) {
-      releaseBtn.classList.remove('hidden');
-    } else {
-      releaseBtn.classList.add('hidden');
-    }
-  }
 
   backdrop.classList.add('open');
-}
-
-function closeUpdateModal() {
-  if (updateInFlight) return;
-  const backdrop = document.getElementById('modalUpdateBackdrop');
-  if (!backdrop) return;
-  if (pendingUpdateInfo?.latestVersion) {
-    dismissedUpdateVersion = pendingUpdateInfo.latestVersion;
-  }
-  backdrop.classList.remove('open');
 }
 
 function onUpdateProgress(ev) {
@@ -1962,7 +1905,6 @@ function onUpdateProgress(ev) {
   const fillEl = document.getElementById('updateProgressFill');
   const errBox = document.getElementById('updateErrorBox');
   const btnNow = document.getElementById('btnUpdateNow');
-  const btnLater = document.getElementById('btnUpdateLater');
 
   if (progressWrap) progressWrap.classList.remove('hidden');
 
@@ -1996,7 +1938,6 @@ function onUpdateProgress(ev) {
       btnNow.disabled = false;
       btnNow.textContent = 'REINTENTAR';
     }
-    if (btnLater) btnLater.disabled = false;
     if (errBox && ev.message) {
       errBox.textContent = ev.message;
       errBox.classList.remove('hidden');
