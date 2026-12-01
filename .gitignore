@@ -1,0 +1,12 @@
+# Compiled binaries & installers (published via GitHub Releases)
+build/bin/
+NexusLAN_Instalador.exe
+SHA256SUMS.txt
+*.exe
+*.lnk
+*.syso
+
+# Scratch / temporary workspace files
+scratch/
+*.log
+*.tmp

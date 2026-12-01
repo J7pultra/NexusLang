@@ -1,0 +1,631 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>NexusLAN - Red Gamer P2P</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <!-- Custom Draggable Titlebar -->
+  <header class="titlebar" id="appTitlebar" style="--wails-draggable:drag;">
+    <div class="titlebar-brand" style="--wails-draggable:drag;">
+      <div class="brand-glow-circle"></div>
+      <svg class="titlebar-logo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <polygon points="12 2 2 7 12 12 22 7 12 2"></polygon>
+        <polyline points="2 17 12 22 22 17"></polyline>
+        <polyline points="2 12 12 17 22 12"></polyline>
+      </svg>
+      <div class="titlebar-title">NEXUS<span>LAN</span> <small>// P2P GAMING</small></div>
+    </div>
+    <div class="titlebar-controls" style="--wails-draggable:no-drag;">
+      <button class="titlebar-update-btn hidden" id="btnTitlebarUpdate" title="Actualización de NexusLAN disponible">
+        <span class="update-pill-dot"></span>
+        <span id="titlebarUpdateLabel">NUEVA VERSIÓN</span>
+      </button>
+      <button class="titlebar-console-btn" id="btnTitlebarConsole" title="Abrir Consola Técnica">
+        <span class="live-pulse-dot"></span>
+        <span class="btn-prompt">&gt;_</span> CONSOLA
+      </button>
+      <button class="win-btn tray" id="btnMinimizeTray" title="Minimizar a la bandeja del sistema (Segundo plano / Iconos ocultos)">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2 10l2 4h8l2-4"></path>
+          <line x1="8" y1="2" x2="8" y2="9"></line>
+          <polyline points="5 6 8 9 11 6"></polyline>
+        </svg>
+      </button>
+      <button class="win-btn" id="btnMinimize" title="Minimizar">
+        <svg width="12" height="12" viewBox="0 0 12 12"><rect y="5" width="12" height="2" fill="currentColor"/></svg>
+      </button>
+      <button class="win-btn close" id="btnClose" title="Cerrar">
+        <svg width="12" height="12" viewBox="0 0 12 12">
+          <line x1="1" y1="1" x2="11" y2="11" stroke="currentColor" stroke-width="2"/>
+          <line x1="11" y1="1" x2="1" y2="11" stroke="currentColor" stroke-width="2"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main Viewports Container -->
+  <main class="app-viewport">
+    <!-- Service Connectivity Banner (Non-intrusive, hidden when NexusLANService is online) -->
+    <div class="network-alert-banner" id="serviceStatusBanner" style="display: none; margin: 8px 24px 0 24px; flex-shrink: 0;">
+      <div class="net-alert-left">
+        <span class="net-alert-dot"></span>
+        <div class="net-alert-texts">
+          <span class="net-alert-title" id="serviceAlertTitle">SERVICIO DE RED INACTIVO</span>
+          <span class="net-alert-msg" id="serviceAlertMsg">El servicio de red de NexusLAN no está activo. Ejecuta NexusLAN_Instalador.exe para repararlo.</span>
+        </div>
+      </div>
+      <div class="net-alert-right">
+        <span class="net-alert-countdown" id="serviceAlertBadge">SIN SERVICIO</span>
+      </div>
+    </div>
+
+    <!-- ========================================== -->
+    <!-- VIEW 1: WELCOME SCREEN (Choose Role)      -->
+    <!-- ========================================== -->
+    <section class="view-screen active" id="viewWelcome">
+      <div class="welcome-header">
+        <div class="cyber-badge">VIRTUAL LAN & EXIT-NODE HUB</div>
+        <h1 class="welcome-title">¿QUÉ DESEAS HACER HOY?</h1>
+        <p class="welcome-subtitle">Conecta con tus amigos sin configurar puertos ni IP públicas.</p>
+      </div>
+
+      <div class="cards-choice-container">
+        <!-- Card: Crear Sala -->
+        <div class="choice-card" id="btnChooseHost">
+          <div class="card-glow-effect cyan"></div>
+          <div class="card-icon-box cyan">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="2" width="20" height="8" rx="2" ry="2"></rect>
+              <rect x="2" y="14" width="20" height="8" rx="2" ry="2"></rect>
+              <line x1="6" y1="6" x2="6.01" y2="6"></line>
+              <line x1="6" y1="18" x2="6.01" y2="18"></line>
+            </svg>
+          </div>
+          <h2 class="choice-card-title">CREAR UNA SALA</h2>
+          <p class="choice-card-desc">Tú serás el anfitrión. Tus amigos se conectarán a tu PC para jugar en LAN o usar tu conexión residencial.</p>
+          <div class="card-action-btn cyan">CREAR SALA →</div>
+        </div>
+
+        <!-- Card: Unirse a Sala -->
+        <div class="choice-card" id="btnChooseClient">
+          <div class="card-glow-effect green"></div>
+          <div class="card-icon-box green">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="6" width="20" height="12" rx="2"></rect>
+              <path d="M6 12h4m-2-2v4"></path>
+              <circle cx="17" cy="10" r="1"></circle>
+              <circle cx="15" cy="13" r="1"></circle>
+            </svg>
+          </div>
+          <h2 class="choice-card-title">UNIRSE A UNA SALA</h2>
+          <p class="choice-card-desc">Únete al mundo o red de tu amigo ingresando el código de invitación que te compartió.</p>
+          <div class="card-action-btn green">UNIRSE AHORA →</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================== -->
+    <!-- VIEW 2: CONFIGURATION FORM (Fill Details)  -->
+    <!-- ========================================== -->
+    <section class="view-screen" id="viewConfig">
+      <div class="config-top-bar">
+        <button class="btn-back" id="btnBackToWelcome">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="15 18 9 12 15 6"></polyline>
+          </svg>
+          VOLVER AL INICIO
+        </button>
+        <div class="config-role-pill" id="configRolePill">MODO HOST</div>
+      </div>
+
+      <div class="form-cyber-container">
+        <h2 class="form-title" id="formMainTitle">CONFIGURAR TU SALA</h2>
+        <p class="form-subtitle" id="formMainSubtitle">Completa los datos para iniciar la red virtual.</p>
+
+        <!-- Common: Player Nickname -->
+        <div class="input-block">
+          <label class="cyber-label" for="userNicknameInput">TU APODO EN EL JUEGO (NICKNAME) <span style="color:var(--neon-pink)">*</span></label>
+          <div class="input-with-icon">
+            <span class="input-icon">👤</span>
+            <input type="text" id="userNicknameInput" class="cyber-input" placeholder="Tu apodo" value="" autocomplete="off">
+          </div>
+        </div>
+
+        <!-- Host Fields -->
+        <div id="fieldsHostGroup">
+          <div class="input-block">
+            <label class="cyber-label" for="roomNameInput">NOMBRE DE LA SALA <span style="color:var(--neon-pink)">*</span></label>
+            <div class="input-with-icon">
+              <span class="input-icon">🏷️</span>
+              <input type="text" id="roomNameInput" class="cyber-input" placeholder="Nombre de la sala" value="" autocomplete="off">
+            </div>
+          </div>
+        </div>
+
+        <!-- Client Fields -->
+        <div id="fieldsClientGroup" style="display: none;">
+          <div class="input-block">
+            <label class="cyber-label" for="remoteAddrInput">NOMBRE DE LA SALA O CÓDIGO CORTO <span style="color:var(--neon-pink)">*</span></label>
+            <div class="input-with-icon">
+              <span class="input-icon">🏷️</span>
+              <input type="text" id="remoteAddrInput" class="cyber-input" placeholder="Sala o código corto" value="" autocomplete="off">
+            </div>
+            <span class="input-hint" style="font-size: 10px; color: var(--text-muted); margin-top: 2px; display: block;">
+              💡 Escribe el nombre de la sala o pega el código corto.
+            </span>
+          </div>
+
+          <div class="switch-block">
+            <div class="switch-texts">
+              <span class="switch-name">USAR CONEXIÓN A INTERNET DEL ANFITRIÓN</span>
+              <span class="switch-hint">Tu PC navegará con la misma red e IP pública de tu amigo. Desactívalo si solo deseas jugar en LAN.</span>
+            </div>
+            <label class="cyber-switch">
+              <input type="checkbox" id="fullExitNodeToggle">
+              <span class="slider-cyber"></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Common: Room Password -->
+        <div class="input-block">
+          <label class="cyber-label" for="pskPasswordInput">CONTRASEÑA DE LA SALA <span style="color:var(--neon-pink)">*</span></label>
+          <div class="input-with-icon">
+            <span class="input-icon">🔒</span>
+            <input type="password" id="pskPasswordInput" class="cyber-input" placeholder="Mínimo 8 caracteres" value="" autocomplete="off">
+          </div>
+        </div>
+
+        <!-- Form Validation Error Banner -->
+        <div class="form-error-cyber-alert" id="formValidationBanner" style="display: none;">
+          <span class="err-cyber-icon">⚠️</span>
+          <span class="err-cyber-msg" id="formValidationErrorText">Por favor completa todos los campos requeridos.</span>
+        </div>
+
+        <!-- Big Launch Button -->
+        <button class="btn-cyber-submit" id="btnSubmitConnect">
+          <span class="btn-shimmer"></span>
+          <span class="btn-text" id="btnSubmitText">INICIAR SALA Y CONECTAR</span>
+          <span class="btn-arrow">⚡</span>
+        </button>
+      </div>
+    </section>
+
+    <!-- ========================================== -->
+    <!-- VIEW 3: ACTIVE ROOM (Connected Dashboard)  -->
+    <!-- ========================================== -->
+    <section class="view-screen" id="viewActiveRoom">
+      <!-- Active Room Header -->
+      <div class="active-room-header">
+        <div class="room-title-box">
+          <div class="pulse-indicator" id="roomPulseIndicator"></div>
+          <div>
+            <h2 class="active-room-name" id="activeRoomName">Los Pibes Minecraft</h2>
+            <span class="active-room-sub" id="activeRoomSub">SALA ACTIVA Y PROTEGIDA</span>
+          </div>
+        </div>
+
+        <button class="btn-disconnect-cyber" id="btnDisconnectRoom">
+          DESCONECTARSE
+        </button>
+      </div>
+
+      <!-- Real-Time Network / Reconnection Alert Banner -->
+      <div class="network-alert-banner" id="networkAlertBanner" style="display: none;">
+        <div class="net-alert-left">
+          <span class="net-alert-dot" id="netAlertDot"></span>
+          <div class="net-alert-texts">
+            <span class="net-alert-title" id="netAlertTitle">SIN CONEXIÓN A INTERNET</span>
+            <span class="net-alert-msg" id="netAlertMsg">Esperando recuperación de red para reconectar automáticamente...</span>
+          </div>
+        </div>
+        <div class="net-alert-right">
+          <span class="net-alert-countdown" id="netAlertCountdown">RECONECTANDO...</span>
+        </div>
+      </div>
+
+      <!-- Connecting / Loading Progress State -->
+      <div class="connecting-card-cyber" id="connectingProgressOverlay" style="display: none;">
+        <div class="connecting-card-glow"></div>
+        <div class="connecting-header">
+          <div class="connecting-spinner-wrapper">
+            <div class="cyber-spinner-ring"></div>
+            <div class="cyber-spinner-core">⚡</div>
+          </div>
+          <div class="connecting-title-col">
+            <div class="connecting-main-title" id="connectingStatusTitle">ESTABLECIENDO ENLACE VIRTUAL...</div>
+            <div class="connecting-sub-desc" id="connectingStatusDesc">Iniciando adaptador Wintun y buscando al host</div>
+          </div>
+          <div class="connecting-pct" id="connectingPercentText">35%</div>
+        </div>
+        <div class="connecting-bar-track">
+          <div class="connecting-bar-fill" id="connectingProgressBar" style="width: 35%;"></div>
+        </div>
+        <div class="connecting-milestones">
+          <div class="milestone-item active" id="msWintun">
+            <span class="ms-dot"></span>
+            <span class="ms-label">1. Túnel Wintun</span>
+          </div>
+          <div class="milestone-item" id="msNat">
+            <span class="ms-dot"></span>
+            <span class="ms-label">2. Enlace P2P</span>
+          </div>
+          <div class="milestone-item" id="msSync">
+            <span class="ms-dot"></span>
+            <span class="ms-label">3. Sincronización Sala</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Invite Code Showcase (For Host & Share) -->
+      <div class="invite-banner-glow" id="hostInviteBanner" style="display: none;">
+        <div class="invite-banner-content">
+          <div class="invite-room-info-grid">
+            <div class="invite-info-item">
+              <span class="invite-tag">NOMBRE DE TU SALA</span>
+              <div class="invite-val-row">
+                <span class="invite-code-display highlight" id="hostDisplayRoomName">Mi Sala</span>
+                <button class="btn-mini-copy" id="btnCopyHostRoomName" title="Copiar nombre">📋</button>
+              </div>
+            </div>
+            <div class="invite-info-item">
+              <span class="invite-tag">CÓDIGO CORTO (RÁPIDO)</span>
+              <div class="invite-val-row">
+                <span class="invite-code-display shortcode" id="activeShortCode">--</span>
+                <button class="btn-mini-copy" id="btnCopyShortCode" title="Copiar código corto">📋</button>
+              </div>
+            </div>
+            <div class="invite-info-item">
+              <span class="invite-tag">CONTRASEÑA</span>
+              <div class="invite-val-row">
+                <span class="invite-code-display password" id="hostDisplayPassword">1234</span>
+                <button class="btn-mini-copy" id="btnCopyHostPassword" title="Copiar contraseña">📋</button>
+              </div>
+            </div>
+          </div>
+          <div class="invite-actions-row">
+            <button class="btn-copy-code primary" id="btnCopyRoomDetails">
+              <span>✨</span> COPIAR DATOS DE LA SALA
+            </button>
+            <button class="btn-copy-code secondary" id="btnCopyInviteCode" title="Copiar código completo con endpoints de red">
+              <span>📋</span> COPIAR ENLACE COMPLETO
+            </button>
+            <label style="display:flex;align-items:center;gap:6px;font-size:10.5px;color:var(--text-muted);cursor:pointer;margin-left:auto;" title="Por seguridad, comparte la contraseña por un chat separado">
+              <input type="checkbox" id="toggleIncludePassInInvite" style="accent-color:var(--neon-amber);">
+              <span>Incluir contraseña en el enlace <small style="color:var(--neon-amber)">(no recomendado)</small></span>
+            </label>
+          </div>
+          <span class="invite-code-display" id="activeInviteCode" style="display: none;">NX-......</span>
+        </div>
+      </div>
+
+      <!-- Multi-World LAN Discovery Radar Container -->
+      <div class="lan-games-container" id="lanGamesContainer" style="display: none;"></div>
+
+      <!-- Active Room Content Grid -->
+      <div class="room-content-grid">
+        <!-- Connected Players List (Hamachi Style) -->
+        <div class="cyber-panel players-panel">
+          <div class="panel-header">
+            <span>AMIGOS EN LÍNEA (<span id="connectedCountBadge">1</span>)</span>
+            <span class="subnetwork-pill">SUBRED 10.8.0.0/24</span>
+           </div>
+          <div class="players-list-scroll" id="playersListContainer">
+            <!-- Dynamic Player Cards will be rendered here -->
+          </div>
+        </div>
+
+        <!-- Telemetry & Network Health Panel -->
+        <div class="cyber-panel telemetry-panel">
+          <div class="panel-header">ESTADO DE LA RED EN TIEMPO REAL</div>
+          <div class="telemetry-stat-grid">
+            <div class="telemetry-box">
+              <span class="t-label">LATENCIA (PING)</span>
+              <span class="t-value ping" id="statPing">-- ms</span>
+            </div>
+            <div class="telemetry-box">
+              <span class="t-label">JITTER</span>
+              <span class="t-value cyan" id="statJitter">0.0 ms</span>
+            </div>
+            <div class="telemetry-box">
+              <span class="t-label">PÉRDIDA PAQUETES</span>
+              <span class="t-value green" id="statLoss">0.0%</span>
+            </div>
+            <div class="telemetry-box">
+              <span class="t-label">RUTA ACTIVA</span>
+              <span class="t-value cyan" id="statRouteType">--</span>
+            </div>
+            <div class="telemetry-box">
+              <span class="t-label">DESCARGA</span>
+              <span class="t-value green" id="statSpeedDown">0.0 KB/s</span>
+            </div>
+            <div class="telemetry-box">
+              <span class="t-label">SUBIDA</span>
+              <span class="t-value cyan" id="statSpeedUp">0.0 KB/s</span>
+            </div>
+            <div class="telemetry-box">
+              <span class="t-label">TU IP VIRTUAL</span>
+              <span class="t-value cyan" id="statLocalVPNIP">10.8.0.1</span>
+            </div>
+            <div class="telemetry-box">
+              <span class="t-label">IP PÚBLICA</span>
+              <span class="t-value ip" id="statIp">Cargando...</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ======================================================== -->
+    <!-- MODAL POPUP: ADVERTENCIA CONEXIÓN COMPARTIDA             -->
+    <!-- ======================================================== -->
+    <div class="cyber-modal-backdrop" id="modalExitNodeBackdrop">
+      <div class="cyber-modal-card">
+        <div class="modal-top-accent"></div>
+        <div class="modal-header-row">
+          <div class="modal-alert-badge">
+            <span class="pulse-warning-dot"></span>
+            <span>AVISO DE RENDIMIENTO DE RED</span>
+          </div>
+          <button type="button" class="modal-close-icon" id="btnCloseModalX" title="Cerrar">&times;</button>
+        </div>
+
+        <h3 class="modal-title">¿Deseas activar la conexión del anfitrión?</h3>
+        
+        <div class="modal-body-content">
+          <p class="modal-desc">
+            Al activar esta opción, <strong>todo el tráfico de Internet de tu PC</strong> viajará cifrado hacia el router de tu amigo antes de salir a la web:
+          </p>
+
+          <div class="modal-warning-cards">
+            <div class="m-card warning">
+              <span class="m-card-icon">⚡</span>
+              <div class="m-card-texts">
+                <strong>Puede reducir tu velocidad de navegación</strong>
+                <span>Tu velocidad de descarga dependerá de la velocidad de subida (Upload) contratada por tu amigo.</span>
+              </div>
+            </div>
+
+            <div class="m-card info">
+              <span class="m-card-icon">📡</span>
+              <div class="m-card-texts">
+                <strong>Aumenta el consumo de su red</strong>
+                <span>Si ves videos o descargas archivos pesados, estarás consumiendo el ancho de banda del hogar de tu amigo.</span>
+              </div>
+            </div>
+
+            <div class="m-card tip">
+              <span class="m-card-icon">🎮</span>
+              <div class="m-card-texts">
+                <strong>¿Solo deseas jugar videojuegos?</strong>
+                <span>Te sugerimos <strong>dejarlo desactivado</strong>. Los juegos por LAN (Minecraft, Left 4 Dead 2, etc.) no lo necesitan y tendrán menor latencia.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer-actions">
+          <button type="button" class="btn-modal-cancel" id="btnCancelExitNode">
+            NO, DEJAR DESACTIVADO
+          </button>
+          <button type="button" class="btn-modal-confirm" id="btnConfirmExitNode">
+            <span>SÍ, ACTIVAR CONEXIÓN</span>
+            <span class="btn-arrow">⚡</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ======================================================== -->
+    <!-- MODAL POPUP: DESCONEXIÓN / CAÍDA DE RED / ERROR          -->
+    <!-- ======================================================== -->
+    <div class="cyber-modal-backdrop" id="modalDisconnectBackdrop">
+      <div class="cyber-modal-card" id="disconnectModalCard">
+        <div class="modal-top-accent" id="disconnectModalAccent"></div>
+        <div class="modal-header-row">
+          <div class="modal-alert-badge" id="disconnectModalBadge">
+            <span class="pulse-warning-dot" id="disconnectModalDot"></span>
+            <span id="disconnectModalBadgeText">AVISO DE CONEXIÓN</span>
+          </div>
+          <button type="button" class="modal-close-icon" id="btnCloseDisconnectModalX" title="Cerrar">&times;</button>
+        </div>
+
+        <h3 class="modal-title" id="disconnectModalTitle">Sesión finalizada</h3>
+
+        <div class="modal-body-content">
+          <p class="modal-desc" id="disconnectModalDesc">
+            La conexión con la sala virtual se ha interrumpido.
+          </p>
+
+          <div class="modal-warning-cards">
+            <div class="m-card info" id="disconnectModalTipCard">
+              <span class="m-card-icon" id="disconnectModalTipIcon">💡</span>
+              <div class="m-card-texts">
+                <strong id="disconnectModalTipTitle">¿Qué hacer ahora?</strong>
+                <span id="disconnectModalTipText">Puedes intentar reconectar la sala o volver al menú principal.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-footer-actions">
+          <button type="button" class="btn-modal-cancel" id="btnDisconnectModalConsole" style="display: none;">
+            <span>&gt;_ VER CONSOLA</span>
+          </button>
+          <button type="button" class="btn-modal-cancel" id="btnDisconnectModalHome">
+            VOLVER AL INICIO
+          </button>
+          <button type="button" class="btn-modal-confirm" id="btnDisconnectModalRetry" style="display: none;">
+            <span>🔄 REINTENTAR CONEXIÓN</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Slide-Up Futuristic Terminal Drawer -->
+    <div class="cyber-terminal-drawer" id="cyberTerminalDrawer">
+      <div class="terminal-top-bar" id="terminalDragHandle">
+        <div class="terminal-meta">
+          <span class="terminal-pulse-orb"></span>
+          <span class="terminal-prompt-symbol">&gt;_</span>
+          <span class="terminal-main-text">CONSOLA TÉCNICA DE RED</span>
+          <span class="terminal-tags">// KERNEL &bull; ROUTING &bull; MINECRAFT MULTICAST</span>
+          <span class="terminal-events-count" id="terminalEventsCount">0 eventos</span>
+        </div>
+        <div class="terminal-toolbar">
+          <button class="term-tool-btn" id="btnCopyTerminal" title="Copiar todo el registro">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+            </svg>
+            COPIAR
+          </button>
+          <button class="term-tool-btn" id="btnClearTerminal" title="Limpiar pantalla">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+            </svg>
+            LIMPIAR
+          </button>
+          <button class="term-tool-btn highlight" id="btnMaximizeTerminal" title="Ampliar a pantalla completa">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" id="iconMaximizeTerminal">
+              <polyline points="15 3 21 3 21 9"></polyline>
+              <polyline points="9 21 3 21 3 15"></polyline>
+              <line x1="21" y1="3" x2="14" y2="10"></line>
+              <line x1="3" y1="21" x2="10" y2="14"></line>
+            </svg>
+            <span id="textMaximizeTerminal">EXPANDIR</span>
+          </button>
+          <button class="term-tool-btn close-btn" id="btnCloseTerminal" title="Cerrar consola">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="terminal-body" id="logsContent">
+        <!-- Log entries -->
+      </div>
+      <div class="terminal-bottom-status">
+        <span class="status-tip">📡 Tráfico VPN ChaCha20-Poly1305 activo &bull; Auto-detección LAN Minecraft en UDP 4445</span>
+        <span class="status-live-indicator">LIVE STREAM</span>
+      </div>
+    </div>
+  
+    <!-- Hardware Specs Modal (Silent & Safe Diagnostics) -->
+    <div class="cyber-modal-backdrop" id="hwModalBackdrop" style="display:none;opacity:0;visibility:hidden;transition:all 0.25s ease;">
+      <div class="cyber-modal-card" style="max-width:540px;">
+        <div class="modal-top-accent"></div>
+        <div class="modal-header-row">
+          <div class="modal-alert-badge" style="color:var(--neon-cyan);background:rgba(0,240,255,0.1);">
+            <span class="pulse-indicator-dot" style="background:var(--neon-cyan);width:6px;height:6px;border-radius:50%;display:inline-block;"></span>
+            <span>DIAGNÓSTICO EN TIEMPO REAL</span>
+          </div>
+          <button type="button" class="modal-close-icon" id="btnCloseHwModal">✕</button>
+        </div>
+
+        <h3 class="modal-title" id="hwModalPlayerName">ESPECIFICACIONES DEL EQUIPO</h3>
+        <p class="modal-desc" id="hwModalSub">Sincronizado de forma segura vía NexusLAN (Sin alertas ni procesos invasivos).</p>
+
+        <div class="hw-grid-details" style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:18px;">
+          <div class="hw-item-box" style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:10px 12px;">
+            <span style="font-size:9px;color:var(--text-muted);letter-spacing:1px;font-weight:700;display:block;margin-bottom:4px;">TIPO DE DISPOSITIVO</span>
+            <span id="hwModalDeviceType" style="font-size:12px;color:var(--neon-green);font-weight:600;">Detectando...</span>
+          </div>
+          <div class="hw-item-box" style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:10px 12px;">
+            <span style="font-size:9px;color:var(--text-muted);letter-spacing:1px;font-weight:700;display:block;margin-bottom:4px;">SISTEMA OPERATIVO</span>
+            <span id="hwModalOS" style="font-size:12px;color:#FFF;font-weight:600;">Detectando...</span>
+          </div>
+          <div class="hw-item-box" style="grid-column:span 2;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:10px 12px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                <span style="font-size:9px;color:var(--text-muted);letter-spacing:1px;font-weight:700;">PROCESADOR (CPU)</span>
+                <span id="hwModalCPUCores" style="font-size:10.5px;color:var(--neon-green);font-weight:700;background:rgba(16,185,129,0.12);padding:2px 8px;border-radius:4px;border:1px solid rgba(16,185,129,0.3);letter-spacing:0.5px;">Detectando núcleos...</span>
+              </div>
+              <span id="hwModalCPU" style="font-size:12px;color:var(--neon-cyan);font-weight:600;display:block;">Detectando...</span>
+            </div>
+          <div class="hw-item-box" style="grid-column:span 2;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:10px 12px;">
+            <span style="font-size:9px;color:var(--text-muted);letter-spacing:1px;font-weight:700;display:block;margin-bottom:4px;">TARJETA GRÁFICA (GPU)</span>
+            <span id="hwModalGPU" style="font-size:12px;color:#FBBF24;font-weight:600;">Detectando...</span>
+          </div>
+          <div class="hw-item-box" style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:10px 12px;">
+            <span style="font-size:9px;color:var(--text-muted);letter-spacing:1px;font-weight:700;display:block;margin-bottom:4px;">MEMORIA RAM</span>
+            <span id="hwModalRAM" style="font-size:12px;color:#FFF;font-weight:600;">Detectando...</span>
+          </div>
+          <div class="hw-item-box" style="background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:10px 12px;">
+            <span style="font-size:9px;color:var(--text-muted);letter-spacing:1px;font-weight:700;display:block;margin-bottom:4px;">IP VIRTUAL & PING</span>
+            <span id="hwModalNetwork" style="font-size:12px;color:var(--neon-green);font-weight:600;">10.8.0.x</span>
+          </div>
+        
+            <div class="hw-item-box" style="grid-column:span 2;background:rgba(0,240,255,0.04);border:1px solid rgba(0,240,255,0.22);border-radius:8px;padding:10px 12px;">
+              <span style="font-size:9px;color:var(--neon-cyan);letter-spacing:1px;font-weight:700;display:block;margin-bottom:4px;">🌍 IP PÚBLICA REAL & PAÍS DE ORIGEN</span>
+              <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+                <span id="hwModalPublicIP" style="font-size:13px;color:#00f2fe;font-weight:700;font-family:'JetBrains Mono',monospace;">Detectando IP...</span>
+                <span id="hwModalCountry" style="font-size:12px;color:#FFF;font-weight:600;background:rgba(255,255,255,0.08);padding:3px 10px;border-radius:6px;border:1px solid rgba(255,255,255,0.12);">Consultando ubicación...</span>
+              </div>
+            </div>
+          </div></div>
+
+        <div class="modal-footer-actions" style="justify-content:space-between;align-items:center;">
+          <span style="font-size:10px;color:var(--text-muted);" id="hwModalFooterNotice">🔒 Información de hardware sincronizada con NexusLAN</span>
+          <button type="button" class="btn-modal-cancel" id="btnHwModalOk" style="padding:8px 20px;">CERRAR</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal: Auto-Updater estilo Discord -->
+    <div id="modalUpdateBackdrop" class="cyber-modal-backdrop">
+      <div class="cyber-modal-card update-modal-card" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+        <div class="modal-top-accent"></div>
+        <div class="modal-header-row">
+          <div class="modal-alert-badge cyan">
+            <span class="pulse-warning-dot"></span>
+            ACTUALIZACIÓN DISPONIBLE
+          </div>
+          <button type="button" class="modal-close-icon" id="btnCloseUpdateModal" title="Cerrar">&times;</button>
+        </div>
+
+        <h3 class="modal-title" id="updateModalTitle">Nueva versión de NexusLAN lista</h3>
+        <div class="update-version-row">
+          <span class="update-version-pill current" id="updateCurrentVer">v2.0.0</span>
+          <span class="update-version-arrow">&rarr;</span>
+          <span class="update-version-pill latest" id="updateLatestVer">v2.0.1</span>
+          <span class="update-size-tag" id="updateAssetSize"></span>
+        </div>
+
+        <div class="update-notes-label">NOTAS DE LA VERSIÓN</div>
+        <pre class="update-notes-box" id="updateReleaseNotes">Preparando detalles del lanzamiento...</pre>
+
+        <div class="update-progress-wrap hidden" id="updateProgressWrap">
+          <div class="update-progress-meta">
+            <span id="updateStageLabel">Descargando paquete...</span>
+            <span class="update-progress-numbers">
+              <span id="updateBytesLabel">0.0 MB</span>
+              <span id="updatePercentLabel">0%</span>
+            </span>
+          </div>
+          <div class="update-progress-track">
+            <div class="update-progress-fill" id="updateProgressFill" style="width: 0%;"></div>
+          </div>
+        </div>
+
+        <div class="update-error-box hidden" id="updateErrorBox"></div>
+
+        <div class="modal-footer-actions update-footer-actions">
+          <button type="button" class="btn-modal-link hidden" id="btnOpenReleasePage">Ver en GitHub &#8599;</button>
+          <div class="update-footer-buttons">
+            <button type="button" class="btn-modal-cancel" id="btnUpdateLater">MÁS TARDE</button>
+            <button type="button" class="btn-modal-confirm" id="btnUpdateNow">ACTUALIZAR AHORA</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+</main>
+
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,17 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "NexusLAN",
+  "outputfilename": "NexusLAN",
+  "frontend:dir": "frontend",
+  "author": {
+    "name": "NexusLAN Team",
+    "email": "dev@nexuslan.internal"
+  },
+  "info": {
+    "companyName": "NexusLAN",
+    "productName": "NexusLAN - ExitNode & Gaming VPN",
+    "productVersion": "2.0.0",
+    "copyright": "Copyright 2026 NexusLAN",
+    "comments": "Zero-Config Virtual LAN & Residential Exit Node for Windows"
+  }
+}
