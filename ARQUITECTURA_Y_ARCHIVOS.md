@@ -1,459 +1,404 @@
-# Documentación Completa de NexusLAN — Arquitectura, Funcionamiento y Análisis de Archivos
+# NexusLAN — Auditoría de Arquitectura y Mapa Completo del Proyecto
 
-Este documento reúne la explicación completa de cómo funciona **NexusLAN**, el propósito de cada componente y el análisis detallado de todos los archivos del repositorio (incluyendo su contenido, estructuras, funciones y métodos), junto con el contenido original de [README.md](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/README.md).
-
----
-
-## Tabla de Contenidos
-
-1. [Contenido Original de README.md](#1-contenido-original-de-readmemd)
-2. [Cómo Funciona Todo (Arquitectura General)](#2-cómo-funciona-todo-arquitectura-general)
-3. [Análisis Archivo por Archivo](#3-análisis-archivo-por-archivo)
-   - [Raíz del Proyecto (Go, Wails, Scripts y Config)](#31-raíz-del-proyecto)
-   - [Servicio Windows (`cmd/nexuslan-service/`)](#32-servicio-windows-cmdnexuslan-service)
-   - [IPC por Named Pipe (`backend/ipc/`)](#33-ipc-por-named-pipe-backendipc)
-   - [Telemetría (`backend/telemetry/`)](#34-telemetría-backendtelemetry)
-   - [Motor VPN, Red, Criptografía y Relay (`backend/vpn/`)](#35-motor-vpn-red-criptografía-y-relay-backendvpn)
-   - [Interfaz Gráfica (`frontend/`)](#36-interfaz-gráfica-frontend)
-   - [Instalador Autónomo (`installer/`)](#37-instalador-autónomo-installer)
+> **Documento de referencia técnica optimizado para lectura rápida por humanos e IA.**
+> - **Repositorio oficial:** `https://github.com/J7pultra/NexusLang`
+> - **Stack:** Go 1.24 + Wails v2 (WebView2) + HTML/CSS/Vanilla JS + Wintun (Layer 3 NDIS) + Inno Setup 6
+> - **Plataforma objetivo:** Windows 10/11 x64 (`windows/amd64`)
+> - **Versión base auditada:** `2.0.0`
 
 ---
 
-## 1. Contenido Original de README.md
+## 1. Resumen Arquitectónico e Invariantes Críticas
 
-> A continuación se incluye el contenido íntegro de `README.md`:
+NexusLAN es una VPN P2P Layer 3 sin servidores centrales de datos diseñada para partidas LAN multijugador (Minecraft Java, Minecraft Bedrock, Valve Source/L4D2) y modo *Exit Node* residencial (túnel completo).
 
-# ⚡ NexusLAN - Virtual Gaming LAN & Residential Exit-Node VPN
-
-**NexusLAN** es una solución de red punto a punto de alto rendimiento diseñada para Windows, construida con **Golang**, **Wails v2**, el controlador de kernel **Wintun** (WireGuard) y cifrado **ChaCha20-Poly1305**.
-
----
-
-## 🎯 Capacidades Principales
-
-1. **Modo Exit Node Residencial (Modo Netflix / Bypass de Ubicación)**
-   - Secuestro inverso de la tabla de ruteo (`0.0.0.0/1` y `128.0.0.0/1`) sin alterar la puerta de enlace física.
-   - Todo el tráfico (TCP/UDP/DNS) sale por la conexión residencial de la PC Host.
-   - Protección contra DNS Leaks forzando Cloudflare (`1.1.1.1`) en la interfaz virtual.
-   - Activación automatizada de **Windows NAT** (`New-NetNat`) e IP Forwarding en el Host.
-
-2. **Modo LAN Gaming Zero-Config (Minecraft / L4D2 / Steam)**
-   - Subred virtual `10.8.0.0/24`.
-   - **LAN Discovery Relay**: Sniffer UDP que intercepta anuncios Multicast (`224.0.2.60:4445`) y Broadcast (`255.255.255.255:4445`) de Minecraft y los retransmite al instante al amigo a través del túnel.
-   - Puente TCP transparente automático para los puertos de mundos LAN de Minecraft.
-
-3. **Arquitectura One-Click & Privilegios**
-   - Manifiesto UAC embebido (`wails.exe.manifest`) que solicita elevación de Administrador automáticamente. *(Nota de evolución en el código actual: la GUI se compila con `asInvoker` sin UAC y delega las operaciones de red al servicio `NexusLANService` en `LocalSystem`, manteniendo `--standalone` como fallback si se ejecuta elevado).*
-   - Kill-Switch con restauración instantánea de rutas al desconectar o cerrar la aplicación.
+### Invariantes que NO deben romperse
+1. **Separación de privilegios (Dual-Process):**
+   - `NexusLAN.exe` (GUI Wails): manifiesto `asInvoker` (sin UAC). Nunca manipula Wintun, firewall ni rutas del sistema salvo en fallback explícito `--standalone`.
+   - `NexusLANService.exe` (Windows Service `LocalSystem`): posee los privilegios para crear `NexusLAN Tunnel` (Wintun), configurar rutas/NAT/firewall y ejecutar `VPNEngine`.
+   - La comunicación entre ambos ocurre **exclusivamente** por Named Pipe local `\\.\pipe\NexusLAN-IPC-v1` protegido con SDDL (`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)` — solo `SYSTEM`, `Administrators` e `Interactive Users`).
+2. **Seguridad del túnel y persistencia:**
+   - Cifrado autenticado **ChaCha20-Poly1305** con derivación **Argon2id** (`MinPasswordLength = 8`, salt por sala) y ventana deslizante anti-replay **RFC 6479 de 2048 paquetes** (`[32]uint64`) aislada por `senderSalt`.
+   - Credenciales de sesión guardadas localmente en `%APPDATA%\NexusLAN\session.json` cifradas con **Windows DPAPI** (`CryptProtectData` por usuario).
+   - El servicio `NexusLANService` **nunca** descarga ni ejecuta binarios remotos; el auto-updater vive en `app.go` (proceso GUI), restringe URLs y redirecciones a dominios oficiales de GitHub, exige verificación **SHA-256** contra `SHA256SUMS.txt` y lanza el instalador con `ShellExecuteW("runas")`.
+3. **Aislamiento del Relay LAN (cero broadcast storms):**
+   - El sniffer de Minecraft Java **nunca** enlaza `0.0.0.0:4445`, `127.0.0.1:4445` ni `[::1]:4445`; solo escucha en IPs IPv4 no-loopback activas (`SO_REUSEADDR`) y en tráfico saliente Wintun (`InspectOutboundWintunPacket`).
+   - Los mundos remotos **nunca** se re-emiten a interfaces físicas Wi-Fi/Ethernet ni a `255.255.255.255`: se entregan solo a loopback (`127.0.0.1` / `[::1]`) e inyección sintética en Wintun (`SrcIP = IP virtual real del peer remoto`, `DstIP = 224.0.2.60`, `TTL = 1`).
+   - Todo puerto TCP anunciado localmente se valida con `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_LISTENER`, IPv4+IPv6) descartando puertos sin listener real o cuyo dueño sea `os.Getpid()`.
+   - El Host tiene autoridad absoluta sobre `PacketTypeDiscovery` (sobrescribe `HostIP` y `HostNickname` con la sesión autenticada) y aplica *circuit breaker* de máximo **4 mundos activos por peer**.
 
 ---
 
-## 🚀 Guía de Instalación y Compilación
+## 2. Diagrama de Arquitectura
 
-### Requisitos Previos
-- **Windows 10 / 11 (64-bit)**
-- **Go 1.22+**: [go.dev/dl](https://go.dev/dl/) o `winget install GoLang.Go`
-- **Wails CLI v2**:
-  ```powershell
-  go install github.com/wailsapp/wails/v2/cmd/wails@latest
-  ```
+```mermaid
+flowchart TB
+  subgraph UserSession["Sesión de Usuario (asInvoker - sin UAC)"]
+    UI["frontend/ (index.html, app.js, style.css)\nWebView2 + Wails Runtime"]
+    App["NexusLAN.exe (main.go, app.go, session.go, tray_windows.go)"]
+    Updater["backend/updater/updater.go\nGitHub Releases + SHA256SUMS.txt"]
+    IPCClient["backend/ipc/client.go\nHTTP + SSE sobre Named Pipe"]
+    UI <-->|"Wails Bindings / Events"| App
+    App --> Updater
+    App --> IPCClient
+  end
 
-### 1. Descarga del controlador Wintun
-Ejecuta el script automatizado incluido en la raíz del proyecto:
-```powershell
-powershell -ExecutionPolicy Bypass -File .\setup_wintun.ps1
+  subgraph SystemSession["Servicio Windows (LocalSystem)"]
+    Svc["NexusLANService.exe (cmd/nexuslan-service/main.go)"]
+    IPCServer["backend/ipc/server.go\n\\\\.\\pipe\\NexusLAN-IPC-v1 (SDDL)"]
+    Engine["backend/vpn/vpn_engine.go\nHub Host / Cliente P2P + Telemetría"]
+    Crypto["backend/vpn/crypto.go\nArgon2id + ChaCha20-Poly1305 + Replay 2048"]
+    NAT["backend/vpn/nat_traversal.go\nSTUN + UPnP + MQTT TLS"]
+    Relay["backend/vpn/minecraft_relay.go + tcp_table_windows.go\nJava / Bedrock / Source Relay + TCP Bridges"]
+    Wintun["backend/vpn/wintun_adapter.go + routing_windows.go\nNexusLAN Tunnel (10.8.0.0/24, MTU 1360)"]
+
+    IPCServer <--> Svc
+    Svc <--> Engine
+    Engine --> Crypto
+    Engine --> NAT
+    Engine --> Relay
+    Engine --> Wintun
+  end
+
+  IPCClient <-->|"HTTP JSON + SSE Stream"| IPCServer
+  Engine <-->|"UDP cifrado (4 MiB buf)"| Peers(("Otros nodos NexusLAN"))
+  NAT <-->|"STUN / MQTT TLS"| Brokers(("STUN / Brokers MQTT"))
+  Updater -->|"HTTPS (GitHub allowlist)"| GH(("GitHub Releases\nJ7pultra/NexusLang"))
 ```
-Este script descarga la versión oficial de `wintun.dll` (x64) desde `wintun.net` y la ubica en el directorio raíz y en `build\bin\`.
 
-### 2. Compilar el Ejecutable Final (.exe)
-Dentro del directorio del proyecto, ejecuta:
-```powershell
-wails build -clean
+---
+
+## 3. Estructura de Directorios
+
+```text
+NEXUSLANG/
+├── main.go                          # Punto de entrada GUI Wails + flags (--test, --test-system, --standalone)
+├── app.go                           # Controlador Wails (bindings JS<->Go, cliente IPC, auto-updater, bandeja)
+├── session.go / session_test.go     # Persistencia DPAPI de sesión y autostart HKCU
+├── tray_windows.go                  # Icono de bandeja Win32 nativo y notificaciones balloon
+├── manifest_test.go                 # Test de regresión: verifica manifiesto asInvoker en GUI
+├── wails.json                       # Configuración de proyecto Wails v2
+├── go.mod / go.sum                  # Dependencias Go
+├── wintun.dll                       # Driver Wintun x64 (verificado por SHA-256)
+├── .gitignore                       # Exclusión de binarios compilados, instaladores y temporales
+├── README.md                        # Documentación general de usuario
+├── ARQUITECTURA_Y_ARCHIVOS.md       # Este documento de auditoría
+│
+├── backend/
+│   ├── ipc/                         # Transporte HTTP+SSE sobre Named Pipe con SDDL
+│   │   ├── types.go                 # Contratos JSON compartidos GUI <-> Servicio
+│   │   ├── server.go                # Servidor HTTP/SSE sobre winio Named Pipe
+│   │   ├── client.go                # Cliente HTTP/SSE sobre Named Pipe
+│   │   └── ipc_test.go              # Pruebas de integración round-trip + SSE
+│   ├── telemetry/                   # Medición atómica de ancho de banda
+│   │   ├── bandwidth.go             # BandwidthTracker (bytes in/out, KB/s, MB/s)
+│   │   └── bandwidth_test.go        # Prueba de concurrencia
+│   ├── updater/                     # Auto-actualizador estilo Discord desde GitHub Releases
+│   │   ├── updater.go               # SemVer, GitHub API, allowlist, SHA-256, ShellExecute runas
+│   │   └── updater_test.go          # Pruebas unitarias + httptest round-trip y rechazo de hash inválido
+│   └── vpn/                         # Núcleo VPN Layer 3, NAT traversal y LAN Relay
+│       ├── vpn_engine.go            # Motor central Host/Client, workers zero-alloc, telemetría y peer sync
+│       ├── crypto.go                # Argon2id + ChaCha20-Poly1305 + ventana anti-replay RFC 6479 (2048)
+│       ├── minecraft_relay.go       # Descubrimiento LAN multi-juego, puentes TCP y paquetes sintéticos Wintun
+│       ├── tcp_table_windows.go     # Consulta nativa iphlpapi.dll GetExtendedTcpTable (PID por puerto TCP)
+│       ├── nat_traversal.go         # STUN, UPnP IGD y señalización MQTT sobre TLS cifrada
+│       ├── wintun_adapter.go        # Gestión del adaptador NDIS 'NexusLAN Tunnel' (MTU 1360)
+│       ├── routing_windows.go       # Rutas Windows, Gateway físico, Host NAT, IPv6 leak block y Firewall
+│       ├── embedded_wintun*.go      # Carga y verificación SHA-256 de wintun.dll (embed / noembedwintun)
+│       ├── hardware_windows.go      # Diagnóstico de hardware (CPU/RAM/GPU/OS) y GeoIP
+│       ├── invite.go                # Codificador/decodificador de códigos NX-...
+│       ├── timer_windows.go         # Resolución de timer Windows 1 ms (winmm timeBeginPeriod)
+│       ├── test_suite.go            # Suite QA interactiva (--test / --test-system)
+│       └── *_test.go                # Suites unitarias y de integración (incluye test real de 4 nodos)
+│
+├── cmd/nexuslan-service/
+│   ├── main.go                      # Servicio Windows SCM (LocalSystem) + rotatingLogger + IPC Server
+│   └── winres/                      # Recursos PE (VersionInfo + icono) del servicio
+│
+├── frontend/
+│   ├── index.html                   # UI SPA: Welcome, Config, ActiveRoom, Drawer consola, Modales (incl. Updater)
+│   ├── app.js                       # Lógica cliente, bindings Wails, radar LAN, telemetría y modal de updates
+│   ├── style.css                    # Estilos Cyberpunk Dark + animaciones y modales
+│   └── wailsjs/                     # Bindings TypeScript/JS autogenerados por Wails
+│
+├── installer/
+│   ├── NexusLAN.iss                 # Script oficial Inno Setup 6 (GUI asInvoker + Servicio + /VERYSILENT)
+│   ├── main.go / ui/ / embedded/    # Instalador Go legado (reemplazado por Inno Setup para evitar falsos AV)
+│
+├── build/                           # Recursos de compilación Wails (iconos, info.json, wails.exe.manifest)
+├── winres/                          # Recursos PE de NexusLAN.exe (go-winres)
+├── scripts/
+│   └── publish_release.ps1          # Automatización de bump de versión, tests, build, git tag y GitHub Release
+├── build_exe.bat                    # Compila NexusLAN.exe + NexusLANService.exe en build\bin\
+├── build_installer.bat              # Compila binarios + Inno Setup + genera SHA256SUMS.txt
+├── publicar_actualizacion.bat       # Lanzador 1-clic de scripts\publish_release.ps1
+├── run_dev.bat                      # Modo desarrollo (wails dev)
+├── run_test_suite.bat               # Ejecuta go run . --test
+└── setup_wintun.ps1                 # Descarga oficial de wintun.dll
 ```
-El ejecutable final se generará en:
-`build\bin\NexusLAN.exe`
-
-> **🔥 100% Portable - Un Solo Archivo (.exe):**
-> `wintun.dll` se encuentra incrustado dentro del ejecutable Go (`//go:embed`). Al abrir `NexusLAN.exe`, el programa extrae y registra automáticamente el driver Wintun en segundo plano.
-> **Solo tienes que enviarle el archivo `NexusLAN.exe` a tu amigo.** No necesitas carpetas, instaladores ni archivos DLL adicionales.
 
 ---
 
-## 🎮 Instrucciones de Uso
+## 4. Protocolo de Red, Criptografía y Telemetría
 
-### PC Servidor / Host (La Casa de tu Amigo)
-1. Abre `NexusLAN.exe` como Administrador.
-2. Selecciona la pestaña superior: **MODO HOST (COMPARTIR RED / CASA)**.
-3. El puerto por defecto es `51820` (asegúrate de que en el router del Host esté abierto el puerto UDP 51820 redirigido a su IP local si está detrás de NAT/CGNAT, o usa UPnP/Port Forwarding).
-4. Haz clic en el gran botón central **CONECTAR**.
-5. NexusLAN configurará automáticamente la interfaz Wintun en `10.8.0.1`, creará la regla `New-NetNat` en Windows y abrirá el Firewall.
+### 4.1 Formato de Paquete UDP Cifrado (`backend/vpn/crypto.go`)
+- **Overhead total:** `HeaderSize (13 B)` + `Poly1305 Tag (16 B)` = `29 B` de cifrado (+ `28 B` IPv4/UDP = `57 B` totales; con `DefaultMTU = 1360` se evita fragmentación en enlaces PPPoE/internacionales).
+- **Layout del frame:**
+  `[PacketType (1 B)] [SenderSalt (4 B)] [SeqCounter (8 B)] [Ciphertext + Tag 16 B]`
+- **Nonce ChaCha20-Poly1305 (12 B):** `[SenderSalt (4 B)] [SeqCounter (8 B)]`.
+- **AAD:** los 13 bytes de cabecera (`PacketType || SenderSalt || SeqCounter`).
+- **Anti-replay:** `ReplayWindow` por `SenderSalt` con mapa de bits `[32]uint64` (**2048 paquetes**, O(1) sin asignaciones).
+- **Hot-path:** `EncryptPacketTo` y `DecryptPacketWithSaltTo` operan *in-place* sobre buffers preasignados por worker; sockets UDP configurados con `4 MiB` de buffer RX/TX (`tuneUDPSocket`).
 
-### PC Cliente (Tu PC)
-1. Abre `NexusLAN.exe` como Administrador.
-2. Mantén la pestaña **MODO CLIENTE (CONECTARSE)**.
-3. Introduce la IP Pública y Puerto de tu amigo (ejemplo: `186.28.12.45:51820`).
-4. Selecciona el interruptor **MODO EXIT NODE (NETFLIX)** para enrutar el 100% del tráfico o desactívalo si solo deseas jugar en LAN.
-5. Haz clic en **CONECTAR**.
-6. Una vez en línea, la IP pública cambiará automáticamente para coincidir con la de tu amigo y cualquier mundo en LAN abierto en Minecraft aparecerá en la lista de servidores multijugador.
+### 4.2 Tipos de Paquetes (`PacketType*`)
+| Código | Constante | Dirección | Propósito |
+|---|---|---|---|
+| `0x01` | `PacketTypeData` | Bidireccional | Paquete IPv4 Layer 3 crudo entre interfaces Wintun (`10.8.0.0/24`). El Host valida anti-spoofing de IP origen y conmuta L3 hacia destino o broadcast. |
+| `0x02` | `PacketTypePing` | Cliente → Host / Probes | Heartbeat secuenciado de 12 B (`[sentNano:8][seq:4]`) o probe de candidato (`seq == 0` / `"PUNCH"`). |
+| `0x03` | `PacketTypePong` | Host → Cliente | Eco exacto del payload de `PacketTypePing` para calcular RTT, Jitter, pérdida y selección anti-hairpinning. |
+| `0x04` | `PacketTypeDiscovery` | Bidireccional | JSON `LANDiscoveryMessage` de mundos LAN detectados (Java, Bedrock, Source). |
+| `0x05` | `PacketTypeHandshake` | Cliente → Host | JSON `HandshakeMessage` (`ClientID`, `Nickname`, `Hardware`). |
+| `0x06` | `PacketTypeHandshakeAck` | Host → Cliente | Texto plano con la IP virtual asignada (`10.8.0.2`..`10.8.0.254`). |
+| `0x07` | `PacketTypePeerList` | Host → Clientes | JSON `[]ConnectedPeer` ordenado por IPv4 (enviado en cada handshake, cambio y resync cada 4 s). |
+| `0x08` | `PacketTypeDisconnect` | Bidireccional | Notificación de cierre limpio (`HOST_CLOSED` / `CLIENT_LEFT`). |
 
----
-
-## 2. Cómo Funciona Todo (Arquitectura General)
-
-NexusLAN funciona como una **VPN P2P de Capa 3 (IP) + Relay de Descubrimiento LAN** dividida en dos procesos desacoplados en Windows para eliminar avisos UAC diarios:
-
-1. **GUI sin privilegios (`NexusLAN.exe`, `asInvoker`)**:
-   - Construida con Wails v2 (`main.go`, `app.go`) y frontend web (`frontend/`).
-   - Se comunica con el servicio privilegiado mediante **HTTP + SSE (Server-Sent Events)** sobre un **Windows Named Pipe** (`\\.\pipe\NexusLAN_IPC_v1`).
-   - Guarda la sesión activa cifrada con **Windows DPAPI** en `%APPDATA%\NexusLAN\session.json` para reconexión automática estilo Tailscale.
-   - Gestiona el icono en la bandeja del sistema (`tray_windows.go`) y el autoinicio en `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-   - Si se lanza con `--standalone` o elevado sin servicio activo, usa un `VPNEngine` local como fallback.
-
-2. **Servicio Windows Privilegiado (`NexusLANService.exe`, `LocalSystem`)**:
-   - Corre en segundo plano (`cmd/nexuslan-service/main.go`) con permisos de sistema para crear el adaptador **Wintun**, modificar rutas de Windows, configurar **NetNat** y reglas de Firewall.
-   - Expone la API IPC (`backend/ipc/server.go`) restringida por SDDL (`PipeSDDL`) solo a `LocalSystem`, `Administrators` e `Interactive Users` (bloqueando acceso remoto).
-   - Mantiene vivo el túnel aunque el usuario cierre o minimice la ventana GUI.
-
-3. **Flujo del Motor VPN (`VPNEngine`)**:
-   - **Cifrado y Autenticación (`crypto.go`)**: Deriva una clave de 32 bytes con **Argon2id** (`t=2, m=64 MiB, p=4`) usando la contraseña (mín. 8 caracteres) y la sala normalizada (`NexusLAN-v2:<room>`). Cada paquete usa **ChaCha20-Poly1305** con nonce de 12 bytes (`4B senderSalt + 8B seq`) y una ventana deslizante anti-replay de 64 paquetes por `senderSalt`.
-   - **Adaptador Virtual (`wintun_adapter.go` + `embedded_wintun.go`)**: Extrae `wintun.dll` embebido (verificado por SHA-256), crea/abre el adaptador `"NexusLAN Tunnel"` con un ring buffer de 8 MiB y MTU 1420, asigna IP en `10.8.0.0/24`, perfil de red `Private`, métrica `1` y rutas auxiliares de multicast (`224.0.0.0/4`) y broadcast (`10.8.0.255`, `255.255.255.255`).
-   - **NAT Traversal y Señalización (`nat_traversal.go`)**:
-     - Descubre IPs LAN locales.
-     - En Host, intenta abrir el puerto UDP vía **UPnP IGD**.
-     - Envía peticiones **STUN** (RFC 5389) por el mismo socket UDP para descubrir la IP:puerto reflexiva pública.
-     - Se conecta por **TLS 1.2+ (puerto 8883, `tcp4`)** a brokers MQTT (`broker.emqx.io`, `broker.hivemq.com`, `test.mosquitto.org`) sobre un tópico derivado por SHA-256 de `sala:contraseña`. Todos los mensajes MQTT (`announce`, `disconnect`) van cifrados con `SealOpaque`/`OpenOpaque` y validados por timestamp y `SenderID`.
-   - **Switch Virtual L3 y Anti-Spoofing (`vpn_engine.go`)**:
-     - El **Host** (`10.8.0.1`) asigna IPs (`10.8.0.2`..`10.8.0.254`) por `ClientID` único (evitando secuestro por nickname), valida que la IP origen de cada paquete entrante coincida con la IP asignada a ese peer, reenvía unicast/broadcast/multicast entre clientes y, si `FullExitNode` está activo, inyecta tráfico saliente a Wintun para salir por Internet vía `NexusNAT`.
-     - El **Cliente** envía su tráfico de Wintun al Host. Si `FullExitNode` está activo, `routing_windows.go` añade ruta estática `/32` al Host por el gateway físico, inyecta `0.0.0.0/1` y `128.0.0.0/1` hacia `10.8.0.1`, fuerza DNS `1.1.1.1`/`8.8.8.8` y bloquea tráfico IPv6 global (`2000::/3`) para evitar fugas. Si se pierde Internet o el Host no responde, pausa temporalmente las rutas Exit Node para permitir la recuperación y aplica Kill-Switch al desconectar.
-   - **LAN Discovery Relay (`minecraft_relay.go`)**:
-     - Escucha anuncios de **Minecraft Java** (UDP 4445 / `224.0.2.60`), **Minecraft Bedrock** (UDP 19132 + sondeo RakNet + exención UWP `CheckNetIsolation` + detección de puerto por PID) y **Source Engine / L4D2** (UDP 27015).
-     - Retransmite los mundos por el túnel (`PacketTypeDiscovery`), los re-emite localmente cada 1.5s, inyecta paquetes IPv4/UDP sintéticos en Wintun y crea puentes TCP locales en `127.0.0.1` (con puertos efímeros anti-colisión si dos amigos usan el mismo puerto) y forwarders loopback en el Host si el juego solo escucha en `127.0.0.1`.
-
-4. **Instalador (`installer/main.go`)**:
-   - Embebe `NexusLAN.exe`, `NexusLANService.exe`, `wintun.dll` e `icon.ico`.
-   - Se eleva con UAC, detiene instancias previas, instala archivos en `C:\Program Files\NexusLAN`, configura reglas limpias de Firewall, registra e inicia `NexusLANService` en `LocalSystem` con acciones de recuperación automática, verifica `/v1/health` por Named Pipe, crea accesos directos, registra desinstalador (`Desinstalar.exe --uninstall`) y autoinicio `asInvoker`, y lanza `NexusLAN.exe` des-elevado vía `explorer.exe`.
+### 4.3 Telemetría de Pérdida de Paquetes y Selección de Ruta (`backend/vpn/vpn_engine.go`)
+- **Pérdida de paquetes:** ventana deslizante de 20 pings secuenciados (`pingSeq > 0`). Solo se contabilizan pings confirmados (`acked=true`) o vencidos (`now - sentAt > 2s`); los pings en vuelo (`<= 2s`) y los probes de candidatos (`pingSeq == 0`) **nunca** suman como pérdida. Si hay pocas muestras asentadas (`total < 4` y `< 2` expiradas) y llegó un pong en los últimos `3s`, reporta `0.0%`.
+- **Anti-hairpinning:** `recordCandidatePong` bonifica `-3 ms` a candidatos LAN privados frente a IPs públicas y aplica histéresis para evitar flapping.
 
 ---
 
-## 3. Análisis Archivo por Archivo
+## 5. Contrato IPC (Named Pipe) y Bindings Wails
 
-### 3.1 Raíz del Proyecto
+### 5.1 Endpoints HTTP/SSE en `\\.\pipe\NexusLAN-IPC-v1` (`backend/ipc/server.go`)
+| Método | Ruta | Descripción |
+|---|---|---|
+| `GET` | `/v1/health` | Estado del servicio, versión, PID, uptime y `elevated`. |
+| `GET` | `/v1/status` | `StatusResponse` (`active`, `role`, `telemetry`, `roomName`, `shortCode`). |
+| `POST` | `/v1/room/create` | Valida contraseña (`>= 8` chars) e inicia sala Host. |
+| `POST` | `/v1/room/join` | Parsea código `NX-...`, valida contraseña y une como Cliente. |
+| `POST` | `/v1/room/disconnect` | Detiene `VPNEngine` y limpia túnel/rutas. |
+| `GET` | `/v1/peers` | Retorna `[]vpn.ConnectedPeer` completo. |
+| `GET` | `/v1/logs` | Buffer circular de logs del servicio. |
+| `GET` | `/v1/hardware` | `vpn.HardwareInfo` del host local. |
+| `GET` | `/v1/public-ip` | IP pública detectada. |
+| `GET` | `/v1/invite?port=&includePassword=` | Códigos `shortCode` y `inviteCode`. |
+| `GET` | `/v1/events` | Stream **SSE** (`state_change`, `telemetry_update`, `peers_update`, `lan_game_found`, `lan_game_expired`, `network_status`, `host_disconnected`, `engine_error`, `log_entry`). |
 
-#### [README.md](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/README.md)
-- **Para qué sirve**: Documentación introductoria del proyecto, capacidades, requisitos y guía de compilación/uso.
-- **Qué contiene**: Secciones en Markdown sobre Exit Node, LAN Gaming, compilación con Wails y uso Host/Cliente (incluido íntegramente en la Sección 1).
-
-#### [go.mod](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/go.mod) y [go.sum](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/go.sum)
-- **Para qué sirven**: Definen el módulo Go (`nexuslan`, Go `1.26.0`) y fijan las versiones y checksums de dependencias.
-- **Dependencias principales**:
-  - `github.com/Microsoft/go-winio` (Named Pipes de Windows)
-  - `github.com/wailsapp/wails/v2` (Framework GUI escritorio)
-  - `gitlab.com/NebulousLabs/go-upnp` (Port forwarding UPnP IGD)
-  - `golang.org/x/crypto` (Argon2id y ChaCha20-Poly1305)
-  - `golang.org/x/sys` (Win32 APIs, Registry, Windows Services)
-  - `golang.zx2c4.com/wintun` (Wrapper de `wintun.dll`)
-
-#### [wails.json](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/wails.json)
-- **Para qué sirve**: Configuración del proyecto Wails v2 (`name: "NexusLAN"`, `outputfilename: "NexusLAN"`, `frontend:dir: "frontend"`, metadatos de versión `1.0.0`).
-
-#### [main.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/main.go)
-- **Para qué sirve**: Punto de entrada de `NexusLAN.exe`.
-- **Qué contiene**:
-  - `var assets embed.FS`: Embebe todo `frontend/`.
-  - `func main()`:
-    - Procesa flags CLI: `--test` / `-test` / `test`, `--test-system` / `-test-system`, `--standalone` / `-standalone`, `--autostart` / `-autostart` / `--minimized` / `--tray`.
-    - Extrae `wintun.dll` (`vpn.EnsureWintunDLL()`) si es test, standalone o proceso elevado.
-    - En modo `--test`, adjunta consola (`AttachConsole`) y ejecuta `vpn.RunTestSuiteWithOptions`.
-    - En modo normal, crea `NewAppWithMode(isStandalone)` y arranca `wails.Run` con ventana frameless de `960x640`, `SingleInstanceLock` (`nexuslan-vpn-single-instance-lock-51820`), y bindings a `app`.
-
-#### [app.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/app.go)
-- **Para qué sirve**: Controlador principal de la GUI Wails (`App`), puente entre el frontend JS y `NexusLANService` (vía IPC) o `VPNEngine` local (en modo `--standalone`/fallback elevado).
-- **Estructuras**: `LogEntry`, `ServiceStatus`, `App`.
-- **Funciones y métodos**:
-  - `NewApp()`, `NewAppWithMode(standalone bool)`: Inicializa cliente IPC, logs, HTTP client y escucha señales OS.
-  - `isProcessElevated()`: Verifica si el token actual tiene elevación UAC.
-  - `ensureFallbackEngine()`, `useFallbackEngine()`: Crea/consulta `vpn.VPNEngine` local cuando aplica.
-  - `dispatchEngineEvent(eventName, data)`: Reenvía eventos a Wails (`runtime.EventsEmit`) y dispara notificaciones globo en bandeja.
-  - `setServiceStatus(online, msg)`, `GetServiceStatus()`: Gestiona y expone estado de conexión con `NexusLANService`.
-  - `startup(ctx)`, `shutdown(ctx)`, `listenForOSShutdown()`: Ciclo de vida de la app, `TrayManager` y autoinicio.
-  - `ipcEventLoop(ctx)`, `syncLogsFromService(ctx)`, `getStatusFromService(ctx)`, `handleServiceSSEEvent(eventName, rawData)`: Mantiene conexión de salud y stream SSE con el servicio.
-  - `restoreSessionIfActive()`, `NotifyFrontendReady()`: Sincroniza túnel activo en el servicio o restaura `SavedSession` cifrada con DPAPI.
-  - `addLog(level, message)`, `GetLogs()`: Buffer circular de hasta 250 logs.
-  - `CreateRoom(roomName, password, nickname, port)`, `JoinRoom(inviteCode, password, nickname, fullExitNode)`, `Disconnect()`: Acciones principales de sala (con validación de contraseña >= 8 caracteres y persistencia DPAPI).
-  - `StartHost(...)`, `StartClient(...)`: Bindings heredados que delegan a `CreateRoom`/`JoinRoom`.
-  - `GetRoomShortCode()`, `GetRoomInviteCode(port)`, `GetRoomInviteCodeWithOptions(port, includePassword)`: Obtención de códigos `NX-...`.
-  - `GetStatus()`, `GetConnectedPeers()`, `GetPublicIP()`, `GetLocalHardwareInfo()`, `RunTestSuite()`: Consultas de telemetría, red, hardware y QA.
-  - `MinimizeWindow()`, `MinimizeToTray()`, `ShowFromTray()`, `ToggleMaximizeWindow()`, `CloseWindow()`: Control de ventana frameless y bandeja.
-  - `LaunchGameURL(uri)`: Abre URIs `minecraft://` o `steam://` con `windows.ShellExecute`.
-
-#### [session.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/session.go)
-- **Para qué sirve**: Persistencia segura de la última sesión activa (modo Tailscale) y registro de autoinicio en Windows.
-- **Estructuras**: `SavedSession`, `dpapiSessionEnvelope`.
-- **Funciones**:
-  - `getSessionFilePath()`: Retorna `%APPDATA%\NexusLAN\session.json`.
-  - `dpapiProtect(plaintext)`, `dpapiUnprotect(ciphertext)`: Cifrado/descifrado mediante `windows.CryptProtectData` / `CryptUnprotectData`.
-  - `SaveSession(s)`, `saveSessionLocked(s)`: Serializa y cifra la sesión con DPAPI.
-  - `LoadSession()`: Lee y descifra la sesión; migra sesiones heredadas en texto plano a DPAPI y descarta sesiones corruptas o con contraseña < 8 caracteres.
-  - `ClearSession()`: Elimina `session.json` al desconectarse manualmente.
-  - `SetWindowsAutostart(enable)`, `removeLegacyRunKey()`, `cleanupLegacyScheduledAutostart()`: Configura `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` con `--minimized` y limpia tareas programadas heredadas (`NexusLAN_AutoStart`).
-
-#### [tray_windows.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/tray_windows.go)
-- **Para qué sirve**: Implementa el icono en la Bandeja del Sistema (System Tray) de Windows usando llamadas directas a `user32.dll`, `shell32.dll` y `kernel32.dll`.
-- **Estructuras**: `notifyIconData`, `wndClassExW`, `point`, `msg`, `TrayManager`.
-- **Funciones y métodos**:
-  - `NewTrayManager(ctx, onRestore, onQuit)`: Inicia el hilo dedicado de mensajes Win32 (`messageLoopWorker`).
-  - `messageLoopWorker()`: Extrae el icono del ejecutable, registra clase de ventana oculta, añade `Shell_NotifyIconW` (`NIM_ADD`) y ejecuta el bucle `GetMessageW`/`DispatchMessageW`.
-  - `showContextMenu(hWnd)`: Muestra menú contextual con `"🌐 Abrir NexusLAN"` y `"🚪 Salir de NexusLAN"`.
-  - `HideToTray()`, `ShowFromTray()`: Oculta/restaura la ventana Wails y muestra globo informativo la primera vez.
-  - `showBalloonLocked(title, message, flags)`, `ShowNotification(title, message, level)`: Muestra notificaciones globo cuando la ventana está oculta.
-  - `Destroy()`: Elimina el icono (`NIM_DELETE`) y cierra la ventana de mensajes (`WM_CLOSE`).
-
-#### [manifest_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/manifest_test.go)
-- **Para qué sirve**: Test unitario que verifica que `build/windows/wails.exe.manifest` use `level="asInvoker"` y no `requireAdministrator`.
-- **Función**: `TestGUIManifestIsAsInvoker`.
-
-#### [session_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/session_test.go)
-- **Para qué sirve**: Test unitario de `SaveSession`, `LoadSession` y `ClearSession`.
-- **Función**: `TestDPAPISessionRoundTripAndLegacyMigration` (prueba cifrado DPAPI, migración de texto plano, borrado y limpieza silenciosa de contraseñas débiles).
-
-#### Scripts de Construcción y Utilidades en Raíz
-- **[build_exe.bat](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/build_exe.bat)**: Compila `NexusLAN.exe` (`wails build -clean`), copia `wintun.dll` a `build\bin\` y compila `NexusLANService.exe` (`.\cmd\nexuslan-service`).
-- **[build_installer.bat](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/build_installer.bat)**: Compila GUI + `NexusLANService.exe`, copia binarios e icono a `installer\embedded\`, genera recursos UAC/icono con `go-winres` y compila `NexusLAN_Instalador.exe`.
-- **[run_dev.bat](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/run_dev.bat)**: Verifica Go/Wails y ejecuta `wails dev`.
-- **[run_test_suite.bat](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/run_test_suite.bat)**: Ejecuta la suite QA (`go run . --test`).
-- **[setup_wintun.ps1](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/setup_wintun.ps1)**: Descarga `wintun-0.14.1.zip`, valida SHA-256 (`E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE`) y copia `wintun.dll` a la raíz y a `backend\vpn\wintun.dll`.
-- **Binarios en raíz y `backend/vpn/`**: `wintun.dll` y `backend/vpn/wintun.dll` son copias de la DLL oficial x64 de Wintun (la segunda se embebe vía `//go:embed`).
+### 5.2 Bindings Go → JS (`app.go` / `frontend/wailsjs/go/main/App.d.ts`)
+- **Sala y túnel:** `CreateRoom`, `JoinRoom`, `StartHost`, `StartClient`, `Disconnect`, `GetStatus`, `GetConnectedPeers`, `GetRoomShortCode`, `GetRoomInviteCode`, `GetRoomInviteCodeWithOptions`, `GetPublicIP`, `GetLocalHardwareInfo`.
+- **Servicio, logs y diagnóstico:** `GetServiceStatus`, `GetLogs`, `RunTestSuite`, `NotifyFrontendReady`.
+- **Ventana y sistema:** `MinimizeWindow`, `MinimizeToTray`, `ShowFromTray`, `ToggleMaximizeWindow`, `CloseWindow`, `LaunchGameURL`.
+- **Auto-Updater:** `GetAppVersion`, `CheckForUpdates`, `StartAutoUpdate`, `OpenReleaseURL`.
+- **Eventos Wails emitidos al frontend:** todos los eventos SSE anteriores más `service_status`, `session_restored`, `update_available`, `update_progress`.
 
 ---
 
-### 3.2 Servicio Windows (`cmd/nexuslan-service/`)
+## 6. Auditoría Archivo por Archivo
 
-#### [main.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/cmd/nexuslan-service/main.go)
-- **Para qué sirve**: Binario `NexusLANService.exe` que corre como Servicio de Windows (`LocalSystem`) o en modo consola (`--console`), alojando el `VPNEngine` y el servidor IPC.
-- **Estructuras**: `rotatingLogger` (log rotativo de hasta 5 MiB en `%ProgramData%\NexusLAN\service.log`), `nexusService`.
-- **Funciones y métodos**:
-  - `newRotatingLogger()`, `openFile()`, `WriteLine(level, msg)`, `Close()`: Gestión de logs en disco.
-  - `newNexusService(logger)`: Instancia `VPNEngine` conectando sus callbacks de log y eventos al servidor IPC.
-  - `addLog(level, message)`, `GetLogs()`: Almacena últimos 250 logs y los emite por SSE (`log_entry`).
-  - `waitFirewallReady()`: Espera hasta 10s a que termine la limpieza asíncrona de reglas de firewall al arrancar.
-  - `GetStatus()`, `CreateRoom(req)`, `JoinRoom(req)`, `Disconnect()`, `GetConnectedPeers()`, `GetLocalHardwareInfo()`, `GetPublicIP()`, `GetInviteCodes(port, includePassword)`: Implementan la interfaz `ipc.Backend`.
-  - `initRuntime()`, `shutdownRuntime()`: Prepara `wintun.dll`, limpia reglas de firewall con `vpn.EnsureCleanFirewallState`, inicia `ipc.Server` y detiene limpiamente el motor al cerrar.
-  - `Execute(args, r, changes)`: Implementa `svc.Handler` para el Service Control Manager (SCM) de Windows.
-  - `isProcessElevated()`, `main()`: Detecta si corre como servicio SCM o consola y arranca el ciclo correspondiente.
+### 6.1 Raíz del Proyecto (GUI Wails `package main`)
 
----
+- **[main.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/main.go)** *(99 líneas)*
+  - **Propósito:** Punto de entrada de `NexusLAN.exe`. Soporta flags `--test` (auditoría segura), `--test-system` (pruebas reales de red/Wintun) y `--standalone` (ejecuta `VPNEngine` local sin servicio). Inicializa Wails v2 (`Frameless: true`, `HideWindowOnClose: true`, 1080×740) y enlaza `App`.
+  - **Función:** `main()`.
 
-### 3.3 IPC por Named Pipe (`backend/ipc/`)
+- **[app.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/app.go)** *(1187 líneas)*
+  - **Propósito:** Capa de control de la GUI. Gestiona la conexión IPC con `NexusLANService`, el fallback `--standalone`, la restauración automática de sesiones DPAPI, notificaciones de bandeja y el ciclo de vida completo del auto-updater.
+  - **Tipos:** `LogEntry`, `ServiceStatus`, `App`, `UpdateProgressEvent`.
+  - **Métodos principales:**
+    - Ciclo de vida e IPC: `NewApp`, `NewAppWithMode`, `startup`, `shutdown`, `ipcEventLoop`, `syncLogsFromService`, `getStatusFromService`, `handleServiceSSEEvent`, `dispatchEngineEvent`, `setServiceStatus`, `GetServiceStatus`, `restoreSessionIfActive`, `NotifyFrontendReady`, `listenForOSShutdown`.
+    - Operaciones VPN: `CreateRoom`, `JoinRoom`, `StartHost`, `StartClient`, `Disconnect`, `GetStatus`, `GetConnectedPeers`, `GetRoomShortCode`, `GetRoomInviteCode`, `GetRoomInviteCodeWithOptions`, `GetLogs`, `GetPublicIP`, `GetLocalHardwareInfo`, `RunTestSuite`, `addLog`.
+    - Ventana/OS: `MinimizeWindow`, `MinimizeToTray`, `ShowFromTray`, `ToggleMaximizeWindow`, `CloseWindow`, `LaunchGameURL`, `isProcessElevated`.
+    - Auto-updater: `GetAppVersion`, `autoUpdateLoop` (4 s al inicio + ticker cada 6 h), `checkAndNotifyUpdate`, `CheckForUpdates`, `StartAutoUpdate`, `emitUpdateProgress`, `OpenReleaseURL`.
 
-#### [types.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/ipc/types.go)
-- **Para qué sirve**: Constantes y DTOs JSON compartidos entre cliente y servidor IPC.
-- **Constantes**: `PipePath` (`\\.\pipe\NexusLAN_IPC_v1`), `PipeSDDL` (`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)`), `ServiceVersion` (`"2.0.0"`).
-- **Tipos**: `LogEntry`, `HealthResponse`, `StatusResponse`, `CreateRoomRequest`, `JoinRoomRequest`, `RoomActionResponse`, `InviteResponse`, `PublicIPResponse`, `SSEEvent`.
+- **[session.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/session.go)** *(207 líneas)* y **[session_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/session_test.go)** *(93 líneas)*
+  - **Propósito:** Persistencia cifrada de última sesión activa con Windows DPAPI y gestión de autostart nativo en `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+  - **Tipos:** `SavedSession`, `dpapiSessionEnvelope`.
+  - **Funciones:** `getSessionFilePath`, `dpapiProtect`, `dpapiUnprotect`, `SaveSession`, `saveSessionLocked`, `LoadSession`, `ClearSession`, `SetWindowsAutostart`, `removeLegacyRunKey`, `cleanupLegacyScheduledAutostart`.
 
-#### [client.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/ipc/client.go)
-- **Para qué sirve**: Cliente HTTP + SSE que transporta peticiones sobre el Named Pipe usando `winio.DialPipeContext`.
-- **Métodos de `Client`**:
-  - `NewClient()`, `NewClientWithPipe(pipePath)`
-  - `Health(ctx)` (`GET /v1/health`)
-  - `GetStatus(ctx)` (`GET /v1/status`)
-  - `CreateRoom(ctx, req)` (`POST /v1/room/create`)
-  - `JoinRoom(ctx, req)` (`POST /v1/room/join`)
-  - `Disconnect(ctx)` (`POST /v1/disconnect`)
-  - `GetConnectedPeers(ctx)` (`GET /v1/peers`)
-  - `GetLogs(ctx)` (`GET /v1/logs`)
-  - `GetLocalHardwareInfo(ctx)` (`GET /v1/hardware`)
-  - `GetPublicIP(ctx)` (`GET /v1/public-ip`)
-  - `GetInviteCodes(ctx, port, includePassword)` (`GET /v1/invite`)
-  - `StreamEvents(ctx, onEvent)` (`GET /v1/events`, lector SSE con soporte de keepalive)
-  - `doJSON(ctx, method, path, reqBody, out)`: Helper interno HTTP/JSON.
+- **[tray_windows.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/tray_windows.go)** *(395 líneas)*
+  - **Propósito:** Implementación Win32 directa (`user32.dll` / `shell32.dll`) del icono en bandeja del sistema, menú contextual (`Abrir NexusLAN`, `Salir`) y notificaciones *balloon* cuando la ventana está minimizada.
+  - **Tipos:** `notifyIconData`, `wndClassExW`, `point`, `msg`, `TrayManager`.
+  - **Métodos:** `NewTrayManager`, `messageLoopWorker`, `showContextMenu`, `HideToTray`, `showBalloonLocked`, `ShowNotification`, `ShowFromTray`, `Destroy`.
 
-#### [server.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/ipc/server.go)
-- **Para qué sirve**: Servidor HTTP + SSE sobre Named Pipe con SDDL restringido.
-- **Interfaz**: `Backend` (superficie estricta de operaciones VPN/LAN sin ejecución arbitraria de comandos ni I/O).
-- **Métodos de `Server`**:
-  - `NewServer(backend, elevated)`, `NewServerWithPipe(pipePath, sddl, backend, elevated)`
-  - `Start()`, `Close()`
-  - `EmitEvent(eventName, payload)`: Envía eventos JSON no bloqueantes a todos los clientes SSE suscritos.
-  - Handlers HTTP: `handleHealth`, `handleStatus`, `handleCreateRoom`, `handleJoinRoom` (re-parsea `InviteCode` y valida contraseña), `handleDisconnect`, `handlePeers`, `handleLogs`, `handleHardware`, `handlePublicIP`, `handleInvite`, `handleEvents` (con ticker keepalive de 15s).
-  - `writeJSON(w, statusCode, v)`.
-
-#### [ipc_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/ipc/ipc_test.go)
-- **Para qué sirve**: Pruebas de integración del Named Pipe IPC y streaming SSE con un `stubBackend`.
-- **Función**: `TestNamedPipeRoundTripAndSSE`.
+- **[manifest_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/manifest_test.go)** *(23 líneas)*
+  - **Propósito:** Verifica en `go test` que [build/windows/wails.exe.manifest](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/build/windows/wails.exe.manifest) mantenga `level="asInvoker"` y nunca solicite UAC.
 
 ---
 
-### 3.4 Telemetría (`backend/telemetry/`)
+### 6.2 Servicio Windows (`cmd/nexuslan-service`)
 
-#### [bandwidth.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/telemetry/bandwidth.go)
-- **Para qué sirve**: Mide en tiempo real el tráfico de entrada y salida en Bytes/s, KB/s y MB/s usando contadores atómicos.
-- **Estructuras**: `BandwidthTracker`, `BandwidthStats`.
-- **Métodos**: `NewBandwidthTracker()`, `AddBytesIn(n)`, `AddBytesOut(n)`, `UpdateTick()`, `GetStats()`, `Reset()`.
-
-#### [bandwidth_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/telemetry/bandwidth_test.go)
-- **Para qué sirve**: Prueba concurrencia y ausencia de condiciones de carrera/valores negativos en `BandwidthTracker`.
-- **Función**: `TestBandwidthTrackerConcurrency`.
+- **[cmd/nexuslan-service/main.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/cmd/nexuslan-service/main.go)** *(475 líneas)*
+  - **Propósito:** Binario `NexusLANService.exe` ejecutado por Windows Service Control Manager bajo `LocalSystem` (o en consola interactiva con `--console` para debug). Implementa `ipc.Backend`, hospeda `VPNEngine`, aplica limpieza de firewall y mantiene logs rotativos en `%ProgramData%\NexusLAN\logs\service.log`.
+  - **Tipos:** `rotatingLogger`, `nexusService`.
+  - **Métodos:** `newRotatingLogger`, `openFile`, `WriteLine`, `Close`; `newNexusService`, `addLog`, `waitFirewallReady`, `GetStatus`, `CreateRoom`, `JoinRoom`, `Disconnect`, `GetConnectedPeers`, `GetLogs`, `GetLocalHardwareInfo`, `GetPublicIP`, `GetInviteCodes`, `initRuntime`, `shutdownRuntime`, `Execute`, `isProcessElevated`, `main`.
 
 ---
 
-### 3.5 Motor VPN, Red, Criptografía y Relay (`backend/vpn/`)
+### 6.3 Paquete `backend/ipc`
 
-#### [crypto.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/crypto.go)
-- **Para qué sirve**: Cifrado autenticado del túnel UDP y de la señalización MQTT, derivación de clave y protección anti-replay.
-- **Constantes**: Tipos de paquete (`PacketTypeData` `0x01`, `PacketTypePing` `0x02`, `PacketTypePong` `0x03`, `PacketTypeDiscovery` `0x04`, `PacketTypeHandshake` `0x05`, `PacketTypeHandshakeAck` `0x06`, `PacketTypePeerList` `0x07`, `PacketTypeDisconnect` `0x08`), `MinPasswordLength = 8`, `HeaderSize = 13`, `maxTrackedReplayPeers = 1024`.
-- **Estructuras y métodos**:
-  - `ReplayWindow`: `CheckAndAccept(seq)`, `Reset()` (ventana deslizante de 64 paquetes por bitmap).
-  - `CryptoEngine`:
-    - `NewCryptoEngine(roomName, password)`: Deriva clave con `argon2.IDKey` y genera `senderSalt` aleatorio de 4 bytes.
-    - `SenderSalt()`, `ResetReplayWindow(senderSalt)`, `getOrCreateWindow(senderSalt)` (con evicción LRU).
-    - `EncryptPacket(packetType, plaintext)`, `DecryptPacket(wirePacket)`, `DecryptPacketWithSalt(wirePacket)`.
-    - `SealOpaque(plaintext)`, `OpenOpaque(sealed)`: Cifrado con nonce aleatorio de 96 bits y AAD `"NexusLAN-Signaling-v2"` para MQTT.
+- **[backend/ipc/types.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/ipc/types.go)** *(85 líneas)*
+  - **Propósito:** Constantes del pipe (`PipePath`, `PipeSDDL`, `ServiceVersion`) y DTOs JSON (`LogEntry`, `HealthResponse`, `StatusResponse`, `CreateRoomRequest`, `JoinRoomRequest`, `RoomActionResponse`, `InviteResponse`, `PublicIPResponse`, `SSEEvent`).
 
-#### [crypto_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/crypto_test.go)
-- **Para qué sirve**: Tests unitarios de validación de contraseña, salt por sala, ventana anti-replay, aislamiento por peer y `SealOpaque`/`OpenOpaque`.
-- **Funciones**: `TestNewCryptoEnginePasswordValidation`, `TestCryptoEngineRoomSaltAndWrongPassword`, `TestReplayWindowSlidingBehavior`, `TestCryptoEnginePerPeerReplayIsolation`, `TestSealAndOpenOpaque`.
+- **[backend/ipc/server.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/ipc/server.go)** *(432 líneas)*
+  - **Propósito:** Servidor HTTP + SSE sobre Named Pipe con ACL SDDL (`github.com/Microsoft/go-winio`).
+  - **Tipos:** `Backend` (interface), `sseFrame`, `Server`.
+  - **Métodos:** `NewServer`, `NewServerWithPipe`, `Start`, `Close`, `EmitEvent`, `handleHealth`, `handleStatus`, `handleCreateRoom`, `handleJoinRoom`, `handleDisconnect`, `handlePeers`, `handleLogs`, `handleHardware`, `handlePublicIP`, `handleInvite`, `handleEvents`, `writeJSON`.
 
-#### [embedded_wintun.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/embedded_wintun.go)
-- **Para qué sirve**: Embebe `wintun.dll` (`//go:embed wintun.dll`) y lo extrae verificando su SHA-256 en el directorio del ejecutable, `%ProgramData%\NexusLAN\` o `%LOCALAPPDATA%\NexusLAN\`, configurando `SetDllDirectoryW`.
-- **Funciones**: `SetDllDirectory(dir)`, `EnsureWintunDLL()`, `writeDLLIfMissingOrMismatch(path, data, expectedHash)`.
+- **[backend/ipc/client.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/ipc/client.go)** *(256 líneas)*
+  - **Propósito:** Cliente HTTP/SSE para la GUI sobre `winio.DialPipeContext`.
+  - **Tipos:** `Client`.
+  - **Métodos:** `NewClient`, `NewClientWithPipe`, `Health`, `GetStatus`, `CreateRoom`, `JoinRoom`, `Disconnect`, `GetConnectedPeers`, `GetLogs`, `GetLocalHardwareInfo`, `GetPublicIP`, `GetInviteCodes`, `StreamEvents`, `doJSON`.
 
-#### [wintun_adapter.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/wintun_adapter.go)
-- **Para qué sirve**: Administra la interfaz de red virtual Wintun en Windows (`"NexusLAN Tunnel"`).
-- **Constantes**: `AdapterName`, `TunnelType`, `RingCapacity = 8 MiB`, `DefaultMTU = 1420`.
-- **Estructura**: `WintunDevice`.
-- **Funciones y métodos**:
-  - `CreateOrOpenWintunAdapter()`: Abre o crea el adaptador con GUID determinístico e inicia la sesión Wintun.
-  - `ConfigureIP(ipAddress, subnetMask)`: Configura IP estática con `netsh`, MTU 1420, perfil privado y rutas multicast/broadcast (`224.0.0.0/4`, `10.8.0.255`, `255.255.255.255`).
-  - `deleteTunnelAuxRoutes(ipAddress)`: Elimina rutas auxiliares.
-  - `SetNetworkCategoryPrivate()`: Cambia categoría a `Private`, métrica `1` y crea reglas `NexusLAN_Allow_Inbound` / `NexusLAN_Allow_Outbound`.
-  - `SetDNSConfig()`: Configura DNS `1.1.1.1` y `8.8.8.8` en la interfaz virtual.
-  - `Close()`: Limpia rutas auxiliares, reglas de firewall y cierra sesión/adaptador.
-
-#### [routing_windows.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/routing_windows.go)
-- **Para qué sirve**: Gestiona tablas de ruteo de Windows, NAT en Host, IP forwarding, bloqueo de fugas IPv6 y limpieza de firewall.
-- **Estructuras**: `WindowsRoutingManager`, `PhysicalRouteDetails`.
-- **Métodos y funciones**:
-  - `NewWindowsRoutingManager()`
-  - `GetPhysicalRouteDetails()`, `DetectPhysicalGateway()`: Detecta el gateway físico con menor métrica ignorando adaptadores virtuales (PowerShell `Get-NetRoute` + fallback `route print`).
-  - `SetupClientRouting(remoteServerIP, fullExitNode)`: Añade ruta `/32` al Host y, si `fullExitNode` es true, inyecta `0.0.0.0/1` y `128.0.0.0/1` hacia `10.8.0.1` con rollback atómico y bloqueo de salida IPv6 `2000::/3` (`NexusLAN_Block_IPv6_Leak`).
-  - `RestoreOriginalRoutes()`: Elimina rutas inyectadas y regla IPv6 (Kill-Switch).
-  - `SetupHostNAT(listenPort)`, `CleanupHostNAT()`: Habilita IPv4 forwarding en Wintun y la interfaz física, crea `NexusNAT` (`New-NetNat` para `10.8.0.0/24`), abre UDP `listenPort` y bloquea acceso de clientes VPN a redes privadas RFC1918 del Host (`NexusLAN_Isolate_Host_LAN`).
-  - `EnsureCleanFirewallState(serviceExePath, guiExePath)`: Elimina reglas `NexusLAN*` duplicadas/huérfanas y recrea las reglas base limpias.
-
-#### [invite.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/invite.go)
-- **Para qué sirve**: Parsea códigos de invitación (`NX-...` Base64 JSON o IP), códigos cortos (`NX-SALA#clave`), IPs crudas o nombres de sala.
-- **Estructura**: `DecodedInviteInfo`.
-- **Funciones**: `ParseInviteCode(code)`, `LooksLikeIP(s)`.
-
-#### [hardware_windows.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/hardware_windows.go)
-- **Para qué sirve**: Recopila especificaciones locales de hardware (CPU, núcleos/hilos, RAM, GPU, OS, Laptop/Desktop) vía Registro de Windows y `kernel32.dll` (sin procesos externos), más IP pública y GeoIP (`ipwho.is` / `ipapi.co` / `ipify`).
-- **Estructura**: `HardwareInfo` (y structs Win32 internos `memoryStatusEx`, `systemPowerStatus`, `systemLogicalProcessorInfo`).
-- **Funciones**: `GetLocalHardwareInfo()`, `ResolveIPLocation(ip)`, `fetchLocalGeoIP()`, `getCPUCoresInfo()`, `countryCodeToFlag(code)`.
-
-#### [nat_traversal.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/nat_traversal.go)
-- **Para qué sirve**: Coordina UPnP, STUN y señalización MQTT sobre TLS para descubrir endpoints y perforar NAT (Hole Punching).
-- **Constantes**: `StunServer1/2`, `MqttBroker1/2/3`, `maxMqttPacketSize`, `signalingMaxSkewSec = 120`, `hostRetainedMaxSkewSec = 600`.
-- **Estructuras**: `EndpointCandidate`, `SignalingMessage`, `NATCoordinator`.
-- **Métodos y funciones**:
-  - `NewNATCoordinator(...)`, `SetCrypto`, `SetOnHostClosed`, `SetOnSignalingStatus`, `Start(udpConn)`, `Stop()`, `ForceRecover()`.
-  - `setupUPnP()`: Descubre router IGD y reenvía `localUDPPort`.
-  - `TriggerSTUNQuery()`, `HandleSTUNResponse(buf)`, `parseSTUNResponse(buf)`: Cliente/parser STUN RFC 5389 con validación de Transaction ID y padding de 4 bytes.
-  - `GetCandidates()`, `detectLANAddresses(port)`, `fetchHTTPPublicIP()`.
-  - `connectAndListenSignaling()`, `publishPresence()`, `processSignalingPayload(payload)`, `readMqttLoop(conn, reader)`: Implementación propia de cliente MQTT 3.1.1 sobre TLS (`tcp4:8883`) con mensajes cifrados con `CryptoEngine.SealOpaque`/`OpenOpaque`, protección contra mensajes viejos/propios y pinneado de `SenderID` del Host.
-  - Helpers de wire MQTT: `readMqttPacket`, `decodeRemainingLength`, `parseMqttPublishBody`, `sendMqttConnect`, `sendMqttSubscribe`, `sendMqttPublish`, `sendMqttPing`, `encodeRemainingLength`.
-
-#### [nat_traversal_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/nat_traversal_test.go)
-- **Para qué sirve**: Tests unitarios de framing MQTT fragmentado/coalescido, cifrado/autenticación de señalización y parser STUN.
-- **Funciones**: `TestMqttFraming_CoalescedAndFragmentedPackets`, `TestNATSignalingEncryptionAndAuth`, `TestSTUNParserPaddingAndTransactionID`.
-
-#### [minecraft_relay.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/minecraft_relay.go)
-- **Para qué sirve**: Sniffer, relay y proxy TCP universal para descubrimiento de partidas LAN (Minecraft Java, Minecraft Bedrock y Source Engine / L4D2).
-- **Estructuras**: `LANGameEvent`, `LANDiscoveryMessage`, `LANDiscoveryRelay`, `localGameSession`, `tcpBridgeSession`, `remoteGameSession`.
-- **Métodos y funciones clave**:
-  - `NewLANDiscoveryRelay(...)`, setters (`SetLocalIP`, `SetLocalNickname`, `SetPeerIP`, `SetWintunInjector`, `SetOnGameExpired`, `SetLogFunc`), `Start()`, `Stop()`.
-  - **Sniffers**: `sniffMinecraftJava()` / `readMinecraftJavaLoop()`, `sniffMinecraftBedrock()` / `readMinecraftBedrockLoop()` / `probeBedrockTarget()` / `findBedrockProcessPort()` / `findBedrockPIDs()` (Toolhelp32), `sniffSourceGames()`.
-  - **Gestión de juegos locales**: `handleLocalGameDetected(...)`, `monitorLocalGames()`, `expireLocalGame(sess)` (notifica `"closed"` al túnel cuando un mundo se cierra).
-  - **Recepción y re-emisión remota**: `HandleInboundDiscovery(payload)` (con validación estricta de subred `10.8.0.1..254` y puerto `1..65535` anti-SSRF), `runGameBroadcastLoop`, `dispatchSingleBroadcast`, `broadcastLocallyJava`, `broadcastLocallyBedrock`, `broadcastLocallySource`, `buildIPv4UDPPacket`.
-  - **Puentes TCP**: `ensureHostLoopbackForwarder` (expone juegos que solo escuchan en `127.0.0.1`), `ensureRemoteTCPBridge` (proxy en `127.0.0.1` con fallback a puerto efímero para evitar colisiones entre peers), `ensureTCPBridge`, `serveTCPBridge`, `closeTCPBridge`, `closeRemoteTCPBridge`.
-
-#### [minecraft_relay_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/minecraft_relay_test.go)
-- **Para qué sirve**: Tests unitarios de seguridad (anti-SSRF), colisión de puertos entre dos hosts y expiración TTL de payloads recientes.
-- **Funciones**: `TestRelayRejectsInvalidSubnetAndPorts`, `TestRelaySamePortCollisionAcrossTwoHosts`, `TestRelayRecentPayloadsTTLExpiration`.
-
-#### [vpn_engine.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/vpn_engine.go)
-- **Para qué sirve**: Núcleo central del túnel VPN (`VPNEngine`) que orquesta Wintun, criptografía, ruteo, NAT, relay LAN, multi-peer switching, heartbeats y recuperación automática ante cortes de red.
-- **Estructuras**: `EngineRole`, `HandshakeMessage`, `ConnectedPeer`, `NetworkStatusEvent`, `DisconnectEvent`, `PeerSession`, `Config`, `RoomInvitePayload`, `VPNEngine`, `TelemetryData`.
-- **Métodos principales**:
-  - `NewVPNEngine(logFunc, eventFunc)`
-  - `Start(cfg)`: Inicializa crypto, Wintun, socket UDP, NAT/rutas según rol, `NATCoordinator`, `LANDiscoveryRelay` y lanza los workers.
-  - `Stop()`: Envía `PacketTypeDisconnect`, detiene señalización y relay, restaura rutas/NAT, cierra UDP y Wintun, y resetea telemetría.
-  - **Workers**: `wintunToUDPWorker()`, `udpToWintunWorker()`, `hostMaintenanceWorker()`, `clientPingWorker()`, `telemetryTickWorker()`.
-  - **Gestión de Peers y Seguridad**: `assignOrUpdateClient(...)`, `validatePeerSourceIP(...)` (anti-spoofing), `trackPeerSenderSalt(...)`, `updatePeerLastSeen(...)`, `GetConnectedPeers()`, `broadcastPeerList()`, `notifyPeersUpdate()`, `notifyClientPeers(...)`.
-  - **Envío y Descubrimiento**: `handlePeerEndpointsDiscovered(...)`, `sendClientHandshake()`, `broadcastRaw(...)`, `broadcastRawExcept(...)`, `broadcastTunnelPacket(...)`, `sendDirect(...)`, `writePacketToWintun(...)`.
-  - **Salud de Red y Telemetría**: `hasLocalInternet()`, `recordUDPWrite(err)`, `emitNetworkStatus(...)`, `markHostConnectionHealthy()`, `GetStats()`, `GetState()`, `GetInviteCode(...)`, `GetShortInviteCode()`.
-
-#### [vpn_engine_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/vpn_engine_test.go) y [resilience_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/resilience_test.go)
-- **Para qué sirven**: Pruebas unitarias de asignación de IPs sin hijacking por nickname, pool lleno/wrap-around, anti-spoofing, reseteo de ventana replay en reconexión, errores de socket, puentes de relay, transiciones de señalización y cierre instantáneo de mundos.
-
-#### [test_suite.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/test_suite.go)
-- **Para qué sirve**: Suite de auditoría y QA ejecutable desde la app o CLI (`--test` modo seguro, `--test-system` modo real con mutación de sistema).
-- **Estructuras**: `TestResult`, `TestSuiteSummary`.
-- **Funciones**:
-  - `RunTestSuite(log)`, `RunTestSuiteWithOptions(log, includeSystem)`
-  - 5 pruebas integradas: `testWintunInterfaceCreation`, `testMinecraftMockUDPAnnouncement`, `testWindowsRoutingAudit`, `testKillSwitchRestoration`, `testTwoUserEndToEndConnectivity` (simulación de 1 Host + 3 Clientes).
+- **[backend/ipc/ipc_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/ipc/ipc_test.go)** *(278 líneas)*
+  - **Propósito:** Prueba `TestNamedPipeRoundTripAndSSE` con `stubBackend` sobre Named Pipe real en Windows.
 
 ---
 
-### 3.6 Interfaz Gráfica (`frontend/`)
+### 6.4 Paquete `backend/telemetry`
 
-#### [index.html](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/frontend/index.html)
-- **Para qué sirve**: Estructura DOM de la aplicación de escritorio (960x640, tema oscuro cyberpunk).
-- **Qué contiene**:
-  - Barra de título personalizada arrastrable con botones de consola, bandeja, minimizar y cerrar.
-  - Banner de estado del servicio (`serviceStatusBanner`).
-  - **Vista 1 (`viewWelcome`)**: Selección entre *Crear una Sala* (`HOST`) o *Unirse a una Sala* (`CLIENT`).
-  - **Vista 2 (`viewConfig`)**: Formulario de apodo, sala/código, contraseña (mín. 8 chars) e interruptor de Exit Node.
-  - **Vista 3 (`viewActiveRoom`)**: Dashboard con estado de sala, overlay de progreso de conexión, banner de invitación (`hostInviteBanner`), radar multi-mundo LAN (`lanGamesContainer`), lista de amigos (`playersListContainer`) y panel de telemetría (Ping, IP virtual, descarga, subida, IP pública).
-  - Modales: Advertencia de Exit Node (`modalExitNodeBackdrop`), Desconexión/Error (`modalDisconnectBackdrop`) y Especificaciones de Hardware (`hwModalBackdrop`).
-  - Consola técnica deslizable (`cyberTerminalDrawer`).
-
-#### [app.js](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/frontend/app.js)
-- **Para qué sirve**: Controlador de estado de la UI, comunicación con bindings Go de Wails (`window.go.main.App.*`) y suscripción a eventos en tiempo real (`window.runtime.EventsOn`).
-- **Funciones principales**:
-  - Inicialización y sincronización: `pullInitialSessionState()`, `onServiceStatus()`, `onSessionRestored()`, `disableZoomControls()`, `setupNavigationEvents()`.
-  - Flujo de conexión: `selectRole()`, `showScreen()`, `showFormError()`, `clearFormErrors()`, `handleStartConnection()`, `handleDisconnect()`, `startConnectingProgress()`, `finishConnectingProgress()`, `hideConnectingProgress()`.
-  - Estado de red y modales: `onStateChange()`, `onNetworkStatus()`, `resetNetworkBanner()`, `onHostDisconnected()`, `onEngineError()`, `openDisconnectModal()`, `closeDisconnectModal()`.
-  - Peers y telemetría: `onPeersUpdate()`, `createPlayerCardElement()`, `onTelemetryUpdate()`, `fetchInitialPublicIP()`, `openHardwareModal()`, `closeHardwareModal()`.
-  - Radar LAN: `onLANGameFound()`, `onLANGameExpired()`, `renderLanGames()`, `handleJoinLanGameDirectly()`, `resolveLanHostName()`, `buildLanHelpText()`, `clearAllLanGames()`, `ensureLanSweepInterval()`.
-  - Consola técnica y utilidades: `toggleTerminal()`, `setTerminalOpen()`, `toggleMaximizeTerminal()`, `copyTerminalLogs()`, `clearTerminalLogs()`, `appendLogEntry()`, `loadInitialLogs()`, `copyTextToClipboard()`.
-
-#### [style.css](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/frontend/style.css)
-- **Para qué sirve**: Hoja de estilos completa (2,231 líneas) con variables de tema neón (`--neon-cyan`, `--neon-green`, `--neon-crimson`, `--neon-amber`), tipografías `Chakra Petch` y `JetBrains Mono`, cuadrícula animada, tarjetas, switches, modales, radar LAN y consola técnica.
-
-#### [package-lock.json](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/frontend/package-lock.json) y [package.json.md5](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/frontend/package.json.md5)
-- **Para qué sirven**: Metadatos mínimos del directorio `frontend` para tooling/Wails (el frontend usa HTML/CSS/JS vanilla sin dependencias npm externas).
+- **[backend/telemetry/bandwidth.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/telemetry/bandwidth.go)** *(116 líneas)* y **[bandwidth_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/telemetry/bandwidth_test.go)** *(63 líneas)*
+  - **Propósito:** Contadores atómicos de tráfico entrante/saliente y cálculo de velocidad por segundo (`KB/s`, `MB/s`).
+  - **Tipos:** `BandwidthTracker`, `BandwidthStats`.
+  - **Métodos:** `NewBandwidthTracker`, `AddBytesIn`, `AddBytesOut`, `UpdateTick`, `GetStats`, `Reset`.
 
 ---
 
-### 3.7 Instalador Autónomo (`installer/`)
+### 6.5 Paquete `backend/updater`
 
-#### [main.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/installer/main.go)
-- **Para qué sirve**: Instalador y desinstalador gráfico todo-en-uno (`NexusLAN_Instalador.exe`) construido con Wails v2.
-- **Qué contiene**:
-  - Embebe (`//go:embed`) `NexusLAN.exe`, `NexusLANService.exe`, `wintun.dll`, `icon.ico` y `ui/`.
-  - Estructura `InstallerApp`.
-- **Funciones y métodos**:
-  - `isRunningAsAdmin()`, `elevateSelf()`: Auto-elevación UAC al iniciar.
-  - `main()`: Detecta `--uninstall` y lanza la ventana Wails de `560x440`.
-  - `startup(ctx)`: Conecta eventos `request_init`, `start_install`, `start_uninstall`, `launch_and_exit`.
-  - `doInstall()`: Cierra procesos previos, detiene servicio previo, limpia tareas/firewall heredados, escribe binarios en `C:\Program Files\NexusLAN` (verificando SHA-256 de `wintun.dll`), copia `Desinstalar.exe`, configura reglas de Firewall, registra e inicia `NexusLANService` en `LocalSystem` con recuperación automática, verifica `/v1/health` por Named Pipe, crea accesos directos, registra entrada en Agregar o quitar programas y autoinicio en `HKCU\...\Run`.
-  - `doUninstall()`: Cierra app, detiene y elimina `NexusLANService`, borra reglas de firewall, accesos directos, registro, carpetas de datos (`APPDATA`, `LOCALAPPDATA`, `ProgramData`, `TEMP`) y programa la eliminación de la carpeta de instalación.
-  - Helpers: `writeVerifiedFile`, `waitForFilesUnlocked`, `stopExistingService`, `installAndStartService`, `waitForServiceHealth`, `uninstallService`, `cleanupAppDirectories`, `killExisting`, `configureFirewall`, `removeFirewallRules`, `createShortcuts`, `removeShortcuts`, `registerUninstall`, `registerAutostart`, `unregisterAutostart`, `unregisterUninstall`, `launchAppDeElevated` (lanza `NexusLAN.exe` vía `explorer.exe` sin token elevado).
+- **[backend/updater/updater.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/updater/updater.go)** *(550 líneas)*
+  - **Propósito:** Auto-actualizador estilo Discord conectado a GitHub Releases (`GitHubOwner = "J7pultra"`, `GitHubRepo = "NexusLang"`, `CurrentVersion = "2.0.0"`).
+  - **Tipos:** `UpdateInfo`, `ProgressCallback`, `githubReleaseAsset`, `githubReleaseResponse`.
+  - **Funciones:**
+    - `DefaultLatestReleaseAPIURL`, `IsAllowedGitHubDownloadURL` (solo HTTPS en `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`; también aplicado en `CheckRedirect`).
+    - `CompareSemVer`, `IsNewerVersion`, `normalizeVersion`, `parseSemVer`.
+    - `ParseSHA256Sums`, `isValidSHA256Hex`.
+    - `CheckForUpdates`, `CheckForUpdatesFromURL`, `checkForUpdatesWithClient`, `fetchText`, `newGitHubSafeHTTPClient`.
+    - `DownloadAndVerify`, `downloadAndVerifyToDir` (descarga con progreso a `%TEMP%\NexusLAN-Update`, verifica SHA-256 y borra temporal si falla).
+    - `LaunchSilentInstaller` (`windows.ShellExecute` con verbo `"runas"` y flags `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /SP-`).
 
-#### [ui/index.html](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/installer/ui/index.html)
-- **Para qué sirve**: Interfaz HTML/CSS/JS embebida del asistente de instalación/desinstalación (pasos: Bienvenida, Progreso, Completado y Desinstalación) comunicada con `installer/main.go` mediante `window.runtime.EventsOn`/`EventsEmit`.
+- **[backend/updater/updater_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/updater/updater_test.go)** *(188 líneas)*
+  - **Pruebas:** `TestCompareSemVerAndIsNewerVersion`, `TestParseSHA256Sums`, `TestIsAllowedGitHubDownloadURL`, `TestCheckForUpdatesAndDownloadVerifyRoundTrip`.
 
-#### Recursos binarios en `installer/`
-- `installer/embedded/`: `NexusLAN.exe`, `NexusLANService.exe`, `wintun.dll`, `icon.ico` (binarios empaquetados dentro del instalador).
-- `installer/rsrc_windows_amd64.syso` y `installer/rsrc_windows_386.syso`: Recursos Win32 generados por `go-winres` (icono y manifiesto UAC de Administrador para el instalador).
-- `installer/NexusLAN_Instalador.exe`: Ejecutable compilado del instalador.
+---
+
+### 6.6 Paquete `backend/vpn` (Núcleo de Red)
+
+- **[backend/vpn/vpn_engine.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/vpn_engine.go)** *(2644 líneas)*
+  - **Propósito:** Coordinador central del túnel Layer 3 en modo `HOST` (hub multi-cliente `10.8.0.1`) o `CLIENT` (`10.8.0.2..254`). Conecta Wintun, `CryptoEngine`, `NATCoordinator`, `LANDiscoveryRelay`, `WindowsRoutingManager` y `BandwidthTracker`.
+  - **Tipos:** `EngineRole`, `LogCallback`, `EventCallback`, `HandshakeMessage`, `ConnectedPeer`, `NetworkStatusEvent`, `DisconnectEvent`, `PeerSession`, `Config`, `RoomInvitePayload`, `endpointCandidate`, `pingSample`, `hostDiscoverySlot`, `VPNEngine`, `TelemetryData`.
+  - **Métodos clave:**
+    - Ciclo de vida: `NewVPNEngine`, `Start`, `Stop`, `fail`, `GetState`, `GetStats`.
+    - Hot-path de datos: `wintunToUDPWorker`, `udpToWintunWorker`, `writePacketToWintun`, `shouldDropNoisePacket`, `tuneUDPSocket`, `fastValidatePeerSourceIP`, `validatePeerSourceIP`.
+    - Control y sesiones: `handleHostHandshake`, `handleClientHandshakeAck`, `assignOrUpdateClient`, `trackPeerSenderSalt`, `updatePeerLastSeen`, `setPeerOctetAddr`, `sendClientHandshake`, `broadcastRaw`, `broadcastRawExcept`, `broadcastTunnelPacket`, `sendDirect`.
+    - Autoridad Discovery: `handleInboundDiscoveryPacket`, `acceptHostPeerDiscovery`.
+    - Peers y rutas: `GetConnectedPeers` (ordenado por IPv4), `broadcastPeerList`, `notifyPeersUpdate`, `notifyClientPeers`, `resolveNicknameByVPNIP`, `registerCandidate`, `recordCandidatePong`, `handlePeerEndpointsDiscovered`, `GetInviteCode`, `GetShortInviteCode`.
+    - Heartbeat, pérdida y resiliencia: `clientPingWorker`, `handleInboundPong`, `recordPongTelemetry`, `computePacketLossLocked`, `probeAllCandidates`, `probeAlternateCandidates`, `hostMaintenanceWorker` (resync `broadcastPeerList` cada 4 s), `telemetryTickWorker`, `hasLocalInternet`, `emitNetworkStatus`, `markHostConnectionHealthy`, `recordUDPWrite`, `isNetworkSocketError`.
+
+- **[backend/vpn/crypto.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/crypto.go)** *(298 líneas)*
+  - **Propósito:** Cifrado de paquetes y señalización con ChaCha20-Poly1305, Argon2id y anti-replay RFC 6479 de 2048 paquetes por peer.
+  - **Tipos:** `ReplayWindow`, `CryptoEngine`.
+  - **Métodos:** `NewCryptoEngine`, `SenderSalt`, `ResetReplayWindow`, `EncryptPacket`, `EncryptPacketTo`, `DecryptPacket`, `DecryptPacketWithSalt`, `DecryptPacketWithSaltTo`, `getOrCreateWindow`, `SealOpaque`, `OpenOpaque`, `ReplayWindow.CheckAndAccept`, `ReplayWindow.Reset`.
+
+- **[backend/vpn/minecraft_relay.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/minecraft_relay.go)** *(1975 líneas)*
+  - **Propósito:** Relay universal de descubrimiento LAN para Minecraft Java (`224.0.2.60:4445`), Minecraft Bedrock (`UDP 19132`) y Source/L4D2 (`UDP 27015`), más puentes TCP optimizados (`SetNoDelay(true)`, buffers 256 KiB, `sync.Pool` de 32 KiB) e inyección de paquetes IPv4/UDP sintéticos en Wintun.
+  - **Tipos:** `LANGameEvent`, `LANDiscoveryMessage`, `LANDiscoveryRelay`, `localGameSession`, `tcpBridgeSession`, `remoteGameSession`, `activeMulticastIface`, `javaIfaceListener`.
+  - **Métodos clave:**
+    - Configuración y ciclo de vida: `NewLANDiscoveryRelay`, `SetLocalIP`, `SetAllowLocalPublish`, `SetLocalNickname`, `SetPeerIP`, `SetWintunInjector`, `SetOnGameExpired`, `SetLogFunc`, `Start`, `Stop`.
+    - Sniffing y anti-eco: `listActiveIPv4MulticastInterfaces`, `localMachineIPv4Set`, `isIPv4InSet`, `listenUDPSharedOnIP`, `syncJavaInterfaceListeners`, `sniffMinecraftJava`, `readMinecraftJavaLoop`, `InspectOutboundWintunPacket`, `processCapturedJavaPacket`, `isEchoedRemoteJavaPacket`, `isRemoteRelayBridgePort`, `handleLocalGameDetected`, `monitorLocalGames`, `expireLocalGame`, `sniffMinecraftBedrock`, `readMinecraftBedrockLoop`, `probeBedrockTarget`, `findBedrockProcessPort`, `sniffSourceGames`.
+    - Recepción y entrega local: `HandleInboundDiscovery`, `runGameBroadcastLoop`, `dispatchSingleBroadcast`, `broadcastLocallyJava`, `broadcastLocallyJavaToTargets`, `broadcastLocallyBedrock`, `broadcastLocallySource`, `buildIPv4UDPPacket`.
+    - Puentes TCP: `ensureHostLoopbackForwarder`, `ensureRemoteTCPBridge`, `ensureTCPBridge`, `serveTCPBridge`, `tuneTCPSocket`, `closeTCPBridge`, `closeRemoteTCPBridge`, `closeBridgeSession`.
+
+- **[backend/vpn/tcp_table_windows.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/tcp_table_windows.go)** *(131 líneas)*
+  - **Propósito:** Consulta nativa a `iphlpapi.dll` (`GetExtendedTcpTable`, `TCP_TABLE_OWNER_PID_LISTENER`) en IPv4 (`AF_INET`) e IPv6 (`AF_INET6`) para verificar que un puerto TCP anunciado pertenezca a un proceso real distinto de `os.Getpid()`.
+  - **Tipos:** `mibTCPRowOwnerPID`, `mibTCP6RowOwnerPID`.
+  - **Funciones:** `decodeNetworkPort`, `queryTCPListenerPIDsForFamily`, `lookupTCPListenerPIDs`, `defaultVerifyLocalTCPListener`.
+
+- **[backend/vpn/nat_traversal.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/nat_traversal.go)** *(986 líneas)*
+  - **Propósito:** Descubrimiento de endpoints públicos/LAN y señalización P2P (STUN RFC 5389, UPnP IGD, brokers MQTT sobre TLS con payloads cifrados mediante `CryptoEngine.SealOpaque`/`OpenOpaque`). Silencia logs STUN repetidos cuando el mapeo `IP:Port` no cambia.
+  - **Tipos:** `EndpointCandidate`, `SignalingMessage`, `NATCoordinator`.
+  - **Métodos:** `NewNATCoordinator`, `SetCrypto`, `SetOnHostClosed`, `SetOnSignalingStatus`, `ForceRecover`, `Start`, `Stop`, `setupUPnP`, `GetCandidates`, `TriggerSTUNQuery`, `HandleSTUNResponse`, `parseSTUNResponse`, `fetchHTTPPublicIP`, `detectLANAddresses`, `connectAndListenSignaling`, `publishPresence`, `processSignalingPayload`, `readMqttLoop`, `readMqttPacket`, `sendMqttConnect`, `sendMqttSubscribe`, `sendMqttPublish`, `sendMqttPing`.
+
+- **[backend/vpn/wintun_adapter.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/wintun_adapter.go)** *(203 líneas)*
+  - **Propósito:** Creación/apertura del adaptador virtual `NexusLAN Tunnel` con `DefaultMTU = 1360`, configuración de IP/máscara/métrica, categoría de red privada y DNS en modo Exit Node.
+  - **Tipos:** `WintunDevice`.
+  - **Métodos:** `CreateOrOpenWintunAdapter`, `ConfigureIP`, `deleteTunnelAuxRoutes`, `SetNetworkCategoryPrivate`, `SetDNSConfig`, `Close`.
+
+- **[backend/vpn/routing_windows.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/routing_windows.go)** *(489 líneas)*
+  - **Propósito:** Tabla de rutas Windows vía `iphlpapi.dll` (`GetIpForwardTable`), detección de gateway físico, rutas `/1` de Exit Node + Kill-Switch + bloqueo de fugas IPv6, NAT del Host (`New-NetNat`) y reglas de Firewall Windows.
+  - **Tipos:** `mibIPForwardRow`, `WindowsRoutingManager`, `PhysicalRouteDetails`, `physicalAdapterCandidate`.
+  - **Métodos:** `NewWindowsRoutingManager`, `GetPhysicalRouteDetails`, `DetectPhysicalGateway`, `SetupClientRouting`, `RestoreOriginalRoutes`, `SetupHostNAT`, `CleanupHostNAT`, `EnsureCleanFirewallState`.
+
+- **[backend/vpn/embedded_wintun.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/embedded_wintun.go)** *(122 líneas)*, **[embedded_wintun_embed.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/embedded_wintun_embed.go)** *(12 líneas)* y **[embedded_wintun_noembed.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/embedded_wintun_noembed.go)** *(7 líneas)*
+  - **Propósito:** Localiza o extrae `wintun.dll` validando su hash SHA-256 esperado (`EnsureWintunDLL`, `SetDllDirectory`). Con `-tags noembedwintun` (usado en Inno Setup) carga `wintun.dll` desde disco sin embeberla en el `.exe`.
+
+- **[backend/vpn/hardware_windows.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/hardware_windows.go)** *(337 líneas)*
+  - **Propósito:** Lectura nativa Win32 de CPU/núcleos, RAM, GPU, OS, tipo de dispositivo y geolocalización IP (`GetLocalHardwareInfo`, `ResolveIPLocation`, `fetchLocalGeoIP`).
+
+- **[backend/vpn/invite.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/invite.go)** *(99 líneas)*
+  - **Propósito:** Parsing de códigos cortos (`NX-SALA`), enlaces Base64URL (`NX-...`) e IPs directas (`ParseInviteCode`, `LooksLikeIP`).
+
+- **[backend/vpn/timer_windows.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/timer_windows.go)** *(31 líneas)*
+  - **Propósito:** Activa/desactiva resolución de temporizador de 1 ms en `winmm.dll` (`enableHighResTimer`, `disableHighResTimer`) mientras el túnel está activo.
+
+- **[backend/vpn/test_suite.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/test_suite.go)** *(1094 líneas)*
+  - **Propósito:** Suite de QA ejecutable desde CLI (`go run . --test` / `--test-system`) o desde la GUI (`RunTestSuite`). Valida 5 pruebas: Wintun C-API, relay multi-juego, auditoría de rutas, Kill-Switch y conectividad P2P de 2 y 4 nodos.
+
+- **Suites de pruebas `backend/vpn/*_test.go`:**
+  - [crypto_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/crypto_test.go) *(234 líneas)*: contraseñas, salt, ventana deslizante de 2048 paquetes, zero-alloc round-trip, aislamiento por `senderSalt`, `SealOpaque`/`OpenOpaque`.
+  - [minecraft_relay_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/minecraft_relay_test.go) *(330 líneas)*: validación anti-SSRF, colisión de puertos, TTL, checksums IPv4/UDP, anti-eco Wi-Fi y loopback libre en `127.0.0.1:4445`.
+  - [nat_traversal_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/nat_traversal_test.go) *(253 líneas)*: framing MQTT fragmentado/coalescido, cifrado de señalización y parser STUN.
+  - [resilience_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/resilience_test.go) *(230 líneas)*: errores de socket, bridges, transiciones de señalización y expiración de mundos locales.
+  - [vpn_engine_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/vpn_engine_test.go) *(335 líneas)*: asignación sin colisión ni hijacking, anti-spoofing, filtro de ruido, selección anti-hairpinning y telemetría de jitter/pérdida.
+  - [four_node_integration_test.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/backend/vpn/four_node_integration_test.go) *(349 líneas)*: prueba real de 4 nodos (1 Host + 3 Clientes sobre UDP cifrado) validando `GetExtendedTcpTable`, cero tormenta de ecos, autoridad del Host, `AssignedIP` en relay, lista completa de 4 peers y pérdida `0.0%` vs expiración `> 2s`.
+
+---
+
+### 6.7 Frontend (`frontend/`)
+
+- **[frontend/index.html](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/frontend/index.html)** *(631 líneas)*
+  - **Propósito:** SPA con barra superior personalizada (incluyendo píldora `#btnTitlebarUpdate`), vistas `#viewWelcome`, `#viewConfig`, `#viewActiveRoom` (tarjetas de telemetría, lista de amigos, radar `#lanGamesContainer`, overlay de progreso `#connectingProgressOverlay`), drawer de consola técnica y modales (`#modalExitNodeBackdrop`, `#modalDisconnectBackdrop`, `#hwModalBackdrop`, `#modalUpdateBackdrop`).
+- **[frontend/app.js](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/frontend/app.js)** *(2005 líneas)*
+  - **Propósito:** Controlador UI reactivo sobre `window.go.main.App` y `window.runtime.EventsOn`.
+  - **Módulos funcionales:**
+    - Sesión y navegación: `pullInitialSessionState`, `setupNavigationEvents`, `showScreen`, `selectRole`, `handleStartConnection`, `handleDisconnect`, `onSessionRestored`, `onStateChange`.
+    - Progreso determinista: `clearConnectingProgressTimers`, `startConnectingProgress`, `finishConnectingProgress` (ocultado garantizado en `1.2 s`), `hideConnectingProgress`.
+    - Peers y telemetría: `createPlayerCardElement`, `onPeersUpdate` (anti-flicker in-place), `onTelemetryUpdate`, `onNetworkStatus`, `onHostDisconnected`, `onEngineError`.
+    - Radar LAN: `getCurrentVirtualIP`, `resolveLanHostName`, `onLANGameFound` (deduplicado por `game|hostIp|motd`), `onLANGameExpired`, `renderLanGames`, `handleJoinLanGameDirectly`, `clearAllLanGames`.
+    - Consola y hardware: `toggleTerminal`, `appendLogEntry`, `loadInitialLogs`, `openHardwareModal`, `closeHardwareModal`.
+    - Auto-Updater estilo Discord: `setupUpdateModalEvents`, `onUpdateAvailable`, `openUpdateModal` (notas vía `textContent`, anti-XSS), `closeUpdateModal`, `onUpdateProgress`.
+- **[frontend/style.css](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/frontend/style.css)** *(2433 líneas)*
+  - **Propósito:** Diseño oscuro cyberpunk (`--neon-cyan`, `--neon-green`, `--neon-crimson`, `--neon-amber`), layout responsive, tarjetas de radar LAN y estilos de modales/actualizador.
+
+---
+
+### 6.8 Empaquetado, Scripts y Automatización de Releases
+
+- **[installer/NexusLAN.iss](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/installer/NexusLAN.iss)** *(199 líneas)*
+  - **Propósito:** Script Inno Setup 6 que empaqueta `NexusLAN.exe`, `NexusLANService.exe` y `wintun.dll`, detiene/instala/arranca `NexusLANService` en `LocalSystem`, configura firewall y relanza `NexusLAN.exe` des-elevado (`runasoriginaluser`) tanto en instalación normal como en auto-actualización silenciosa (`Check: WizardSilent`, `CloseApplications=force`).
+- **[installer/main.go](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/installer/main.go)** *(707 líneas)*: instalador Go legado conservado como referencia.
+- **[build_exe.bat](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/build_exe.bat)**: genera recursos PE (`go-winres`) y compila `build\bin\NexusLAN.exe`, `build\bin\NexusLANService.exe` y `wintun.dll`.
+- **[build_installer.bat](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/build_installer.bat)**: compila ambos binarios con `-tags noembedwintun`, genera `NexusLAN_Instalador.exe` con `ISCC.exe` y calcula automáticamente `SHA256SUMS.txt`.
+- **[publicar_actualizacion.bat](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/publicar_actualizacion.bat)** + **[scripts/publish_release.ps1](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/scripts/publish_release.ps1)**: automatización 1-clic que incrementa la versión en todos los archivos, corre `go test -count=1 ./...`, ejecuta `build_installer.bat`, crea commit + tag `vX.Y.Z`, sube a `https://github.com/J7pultra/NexusLang` y publica el GitHub Release con `NexusLAN_Instalador.exe` y `SHA256SUMS.txt`.
+- **[run_dev.bat](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/run_dev.bat)** / **[run_test_suite.bat](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/run_test_suite.bat)** / **[setup_wintun.ps1](file:///c:/Users/Usuario/OneDrive/Desktop/Wallpaper/NEXUSLANG/setup_wintun.ps1)**: utilidades de desarrollo, QA y descarga de Wintun.
+
+---
+
+## 7. Comandos Rápidos para Verificación y Desarrollo
+
+```powershell
+# 1. Ejecutar toda la suite de tests unitarios e integración (incluye test de 4 nodos)
+go test -count=1 ./...
+
+# 2. Ejecutar auditoría QA integrada (modo seguro sin tocar red)
+go run . --test
+
+# 3. Compilar solo binarios GUI + Servicio (build\bin\)
+.\build_exe.bat
+
+# 4. Compilar instalador Inno Setup + SHA256SUMS.txt
+.\build_installer.bat
+
+# 5. Publicar nueva versión y activar auto-actualización en todos los usuarios
+.\publicar_actualizacion.bat
+```

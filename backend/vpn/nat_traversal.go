@@ -498,6 +498,47 @@ func (c *NATCoordinator) fetchHTTPPublicIP() string {
 	return ""
 }
 
+// isIgnoredLANInterface filters out virtual, VPN, loopback, and APIPA adapters that other PCs cannot reach.
+func isIgnoredLANInterface(ifaceName string, ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	ip4 := ip.To4()
+	if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() {
+		return true
+	}
+	// Exclude NexusLAN VPN subnet (10.8.0.0/24) and APIPA (169.254.0.0/16)
+	if (ip4[0] == 10 && ip4[1] == 8 && ip4[2] == 0) || (ip4[0] == 169 && ip4[1] == 254) {
+		return true
+	}
+
+	lower := strings.ToLower(strings.TrimSpace(ifaceName))
+	ignoredTokens := []string{
+		"nexuslan",
+		"vethernet",
+		"hyper-v",
+		"wsl",
+		"docker",
+		"vmware",
+		"virtualbox",
+		"vbox",
+		"tailscale",
+		"zerotier",
+		"hamachi",
+		"radmin",
+		"loopback",
+		"wintun",
+		"wireguard",
+		"tap-windows",
+	}
+	for _, tok := range ignoredTokens {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *NATCoordinator) detectLANAddresses(port int) []string {
 	var addrs []string
 
@@ -516,12 +557,10 @@ func (c *NATCoordinator) detectLANAddresses(port int) []string {
 		}
 		for _, a := range iAddrs {
 			ipNet, ok := a.(*net.IPNet)
-			if ok && !ipNet.IP.IsLoopback() && ipNet.IP.To4() != nil {
-				ipStr := ipNet.IP.String()
-				if !stringsHasPrefix(ipStr, "10.8.0.") && !stringsHasPrefix(ipStr, "169.254.") {
-					addrs = append(addrs, fmt.Sprintf("%s:%d", ipStr, port))
-				}
+			if !ok || isIgnoredLANInterface(iface.Name, ipNet.IP) {
+				continue
 			}
+			addrs = append(addrs, fmt.Sprintf("%s:%d", ipNet.IP.To4().String(), port))
 		}
 	}
 	return addrs

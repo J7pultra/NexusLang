@@ -1,37 +1,37 @@
 {
-  "FixedFileInfo": {
-    "FileVersion": {
-      "Major": 2,
-      "Minor": 0,
-      "Patch": 0,
-      "Build": 0
-    },
-    "ProductVersion": {
-      "Major": 2,
-      "Minor": 0,
-      "Patch": 0,
-      "Build": 0
-    },
-    "FileFlagsMask": "3f",
-    "FileFlags": "00",
-    "FileOS": "040004",
-    "FileType": "01",
-    "FileSubtype": "00"
-  },
-  "StringFileInfo": {
-    "CompanyName": "NexusLAN",
-    "FileDescription": "NexusLAN - ExitNode & Gaming VPN",
-    "FileVersion": "2.0.0.0",
-    "InternalName": "NexusLAN",
-    "LegalCopyright": "Copyright 2026 NexusLAN",
-    "OriginalFilename": "NexusLAN.exe",
-    "ProductName": "NexusLAN",
-    "ProductVersion": "2.0.0.0"
-  },
-  "VarFileInfo": {
-    "Translation": {
-      "LangID": "0409",
-      "CharsetID": "04B0"
-    }
-  }
+    "FixedFileInfo":  {
+                          "FileVersion":  {
+                                              "Major":  2,
+                                              "Minor":  0,
+                                              "Patch":  1,
+                                              "Build":  0
+                                          },
+                          "ProductVersion":  {
+                                                 "Major":  2,
+                                                 "Minor":  0,
+                                                 "Patch":  1,
+                                                 "Build":  0
+                                             },
+                          "FileFlagsMask":  "3f",
+                          "FileFlags":  "00",
+                          "FileOS":  "040004",
+                          "FileType":  "01",
+                          "FileSubtype":  "00"
+                      },
+    "StringFileInfo":  {
+                           "CompanyName":  "NexusLAN",
+                           "FileDescription":  "NexusLAN - ExitNode \u0026 Gaming VPN",
+                           "FileVersion":  "2.0.1.0",
+                           "InternalName":  "NexusLAN",
+                           "LegalCopyright":  "Copyright 2026 NexusLAN",
+                           "OriginalFilename":  "NexusLAN.exe",
+                           "ProductName":  "NexusLAN",
+                           "ProductVersion":  "2.0.1.0"
+                       },
+    "VarFileInfo":  {
+                        "Translation":  {
+                                            "LangID":  "0409",
+                                            "CharsetID":  "04B0"
+                                        }
+                    }
 }

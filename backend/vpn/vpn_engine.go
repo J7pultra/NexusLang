@@ -79,6 +79,7 @@ type PeerSession struct {
 	VPNIP          string
 	UDPAddr        *net.UDPAddr
 	LastSeen       time.Time
+	LastLANSeen    time.Time
 	PingMs         int64
 	Status         string
 	Hardware       HardwareInfo
@@ -106,11 +107,19 @@ type RoomInvitePayload struct {
 }
 
 type endpointCandidate struct {
-	Addr        *net.UDPAddr
-	Kind        string // "lan", "upnp", "public", "manual"
-	RTTUs       int64
-	LastPongAt  time.Time
-	LastProbeAt time.Time
+	Addr         *net.UDPAddr
+	Kind         string // "lan", "upnp", "public", "manual"
+	RTTUs        int64
+	LastPongAt   time.Time
+	LastProbeAt  time.Time
+	BetterStreak int
+}
+
+type controlPacket struct {
+	pType      byte
+	srcAddr    *net.UDPAddr
+	senderSalt uint32
+	payload    []byte
 }
 
 const pingLossWindowSize = 20
@@ -156,7 +165,19 @@ type VPNEngine struct {
 	clientHandshakeAcked atomic.Bool
 	clientPeers          []ConnectedPeer
 	peerMu               sync.RWMutex
+	lastRouteSwitchAt    time.Time
 	routeTypeVal         atomic.Value
+
+	ctrlCh   chan controlPacket
+	ctrlOnce sync.Once
+
+	// Diagnostic internal drop counters (logged periodically only on non-zero delta)
+	dropsDecrypt         atomic.Uint64
+	dropsReplay          atomic.Uint64
+	dropsAntiSpoof       atomic.Uint64
+	dropsWintunFull      atomic.Uint64
+	dropsNoPeer          atomic.Uint64
+	udpReadTransientErrs atomic.Uint64
 
 	pingMs            atomic.Int64
 	jitterBits        atomic.Uint64
@@ -201,6 +222,7 @@ func NewVPNEngine(logFunc LogCallback, eventFunc EventCallback) *VPNEngine {
 		peersByIP:           make(map[string]*PeerSession),
 		peersByAddr:         make(map[string]string),
 		hostDiscoveryByPeer: make(map[string]map[string]hostDiscoverySlot),
+		ctrlCh:              make(chan controlPacket, 256),
 		nextHostIP:          2,
 		localHardware:       GetLocalHardwareInfo(),
 		logFunc:             logFunc,
@@ -270,6 +292,14 @@ func (e *VPNEngine) Start(cfg Config) error {
 	e.stopChan = make(chan struct{})
 	e.stopDone = make(chan struct{})
 	e.stopOnce = sync.Once{}
+	e.ctrlCh = make(chan controlPacket, 256)
+	e.ctrlOnce = sync.Once{}
+	e.dropsDecrypt.Store(0)
+	e.dropsReplay.Store(0)
+	e.dropsAntiSpoof.Store(0)
+	e.dropsWintunFull.Store(0)
+	e.dropsNoPeer.Store(0)
+	e.udpReadTransientErrs.Store(0)
 	e.bandwidth.Reset()
 	e.pingMs.Store(0)
 	e.jitterBits.Store(0)
@@ -306,6 +336,9 @@ func (e *VPNEngine) Start(cfg Config) error {
 	e.clientPeers = nil
 	e.candidateAddrs = nil
 	e.candidates = nil
+	e.peerMu.Lock()
+	e.lastRouteSwitchAt = time.Time{}
+	e.peerMu.Unlock()
 	e.nextHostIP = 2
 	var cid [16]byte
 	_, _ = rand.Read(cid[:])
@@ -576,14 +609,6 @@ func (e *VPNEngine) Start(cfg Config) error {
 	return nil
 }
 
-func tuneUDPSocket(conn *net.UDPConn) {
-	if conn == nil {
-		return
-	}
-	_ = conn.SetReadBuffer(4 * 1024 * 1024)
-	_ = conn.SetWriteBuffer(4 * 1024 * 1024)
-}
-
 func isPrivateOrLANAddr(addr *net.UDPAddr) bool {
 	if addr == nil || addr.IP == nil {
 		return false
@@ -698,7 +723,7 @@ func (e *VPNEngine) registerCandidate(addr *net.UDPAddr, kind string) bool {
 	return true
 }
 
-// recordCandidatePong records RTT for a responding candidate and applies anti-hairpinning + smooth roaming selection.
+// recordCandidatePong records RTT for a responding candidate and applies anti-hairpinning + strict hysteresis/cooldown.
 func (e *VPNEngine) recordCandidatePong(srcAddr *net.UDPAddr, rttUs int64, now time.Time) (switched bool, active *net.UDPAddr, routeType string) {
 	if srcAddr == nil || srcAddr.IP == nil {
 		return false, nil, ""
@@ -708,9 +733,16 @@ func (e *VPNEngine) recordCandidatePong(srcAddr *net.UDPAddr, rttUs int64, now t
 	}
 	e.registerCandidate(srcAddr, "")
 
+	const (
+		switchCooldown      = 10 * time.Second
+		requiredBetterCount = 3
+		minBetterDeltaUs    = 15000 // 15 ms improvement threshold
+	)
+
 	srcStr := srcAddr.String()
 	e.peerMu.Lock()
 	var currentCand *endpointCandidate
+	var respondingCand *endpointCandidate
 	var curStr string
 	if e.hostUDPAddr != nil {
 		curStr = e.hostUDPAddr.String()
@@ -723,9 +755,32 @@ func (e *VPNEngine) recordCandidatePong(srcAddr *net.UDPAddr, rttUs int64, now t
 				c.RTTUs = (c.RTTUs*3 + rttUs) / 4
 			}
 			c.LastPongAt = now
+			respondingCand = c
 		}
 		if curStr != "" && c.Addr.String() == curStr {
 			currentCand = c
+		}
+	}
+
+	// Track consecutive significantly-better pongs for the responding alternate candidate
+	if respondingCand != nil && curStr != "" && respondingCand.Addr.String() != curStr {
+		if currentCand != nil && currentCand.RTTUs > 0 {
+			betterBy15ms := rttUs+minBetterDeltaUs <= currentCand.RTTUs
+			betterBy25Pct := rttUs*4 <= currentCand.RTTUs*3
+			if betterBy15ms || betterBy25Pct {
+				respondingCand.BetterStreak++
+			} else {
+				respondingCand.BetterStreak = 0
+			}
+		} else {
+			respondingCand.BetterStreak++
+		}
+	} else if respondingCand != nil && curStr != "" && respondingCand.Addr.String() == curStr {
+		// Active candidate responded cleanly; decay alternate streaks
+		for _, c := range e.candidates {
+			if c != respondingCand && c.BetterStreak > 0 {
+				c.BetterStreak = 0
+			}
 		}
 	}
 
@@ -761,9 +816,16 @@ func (e *VPNEngine) recordCandidatePong(srcAddr *net.UDPAddr, rttUs int64, now t
 			shouldSwitch = true
 		} else if best.Addr.String() != curStr {
 			currentStale := currentCand == nil || currentCand.LastPongAt.IsZero() || now.Sub(currentCand.LastPongAt) > 3*time.Second
-			lanUpgrade := best.Kind == "lan" && (currentCand == nil || currentCand.Kind != "lan") && (currentCand == nil || currentCand.RTTUs == 0 || best.RTTUs <= currentCand.RTTUs+5000)
-			significantlyFaster := currentCand != nil && currentCand.RTTUs > 0 && best.RTTUs > 0 &&
-				best.RTTUs+5000 < currentCand.RTTUs && best.RTTUs < (currentCand.RTTUs*80)/100
+			inCooldown := !e.lastRouteSwitchAt.IsZero() && now.Sub(e.lastRouteSwitchAt) < switchCooldown
+			// Anti-hairpinning LAN upgrade (WAN -> LAN) is allowed immediately on first discovery or outside cooldown
+			lanUpgrade := best.Kind == "lan" && (currentCand == nil || currentCand.Kind != "lan") &&
+				(currentCand == nil || currentCand.RTTUs == 0 || best.RTTUs <= currentCand.RTTUs+5000) &&
+				(!inCooldown || e.lastRouteSwitchAt.IsZero())
+			// Active endpoint roaming requires 3 consecutive significantly better pongs (15ms or 25%) + 10s cooldown
+			significantlyFaster := !inCooldown && currentCand != nil && currentCand.RTTUs > 0 && best.RTTUs > 0 &&
+				best.BetterStreak >= requiredBetterCount &&
+				(best.RTTUs+minBetterDeltaUs <= currentCand.RTTUs || best.RTTUs*4 <= currentCand.RTTUs*3)
+
 			if currentStale || lanUpgrade || significantlyFaster {
 				shouldSwitch = true
 			}
@@ -771,6 +833,10 @@ func (e *VPNEngine) recordCandidatePong(srcAddr *net.UDPAddr, rttUs int64, now t
 
 		if shouldSwitch {
 			e.hostUDPAddr = best.Addr
+			e.lastRouteSwitchAt = now
+			for _, c := range e.candidates {
+				c.BetterStreak = 0
+			}
 			switched = true
 		}
 	}
@@ -804,8 +870,8 @@ func (e *VPNEngine) handlePeerEndpointsDiscovered(_ string, _ string, endpoints 
 		if e.config.Role == RoleClient {
 			e.registerCandidate(dstAddr, ep.Type)
 		} else {
-			// Host sends punch packet to client
-			_ = e.sendDirect(PacketTypePing, []byte("PUNCH"), dstAddr)
+			// Host sends punch packet to client without poisoning UDP error counter
+			_ = e.sendDirectNoErrCount(PacketTypePing, []byte("PUNCH"), dstAddr)
 		}
 	}
 
@@ -826,17 +892,19 @@ func (e *VPNEngine) handlePeerEndpointsDiscovered(_ string, _ string, endpoints 
 				e.log("OK", "DNS y rutas de Exit Node aplicados tras enlace P2P.")
 			}
 		}
-		// Fire parallel RTT probes + handshake across all candidates
-		var probePayload [12]byte
-		binary.LittleEndian.PutUint64(probePayload[0:8], uint64(time.Now().UnixNano()))
-		for _, addr := range resolved {
-			_ = e.sendDirect(PacketTypePing, probePayload[:], addr)
+		// Fire parallel RTT probes (and handshake only while still connecting)
+		if !e.clientHandshakeAcked.Load() {
+			var probePayload [12]byte
+			binary.LittleEndian.PutUint64(probePayload[0:8], uint64(time.Now().UnixNano()))
+			for _, addr := range resolved {
+				_ = e.sendDirectNoErrCount(PacketTypePing, probePayload[:], addr)
+			}
+			e.sendClientHandshake()
 		}
-		e.sendClientHandshake()
 	}
 }
 
-// wintunToUDPWorker reads packets from Wintun and routes them to the proper connected peer(s) with zero hot-path allocations.
+// wintunToUDPWorker drains bursts of packets from Wintun's 8 MiB ring buffer and routes them with zero hot-path allocations.
 func (e *VPNEngine) wintunToUDPWorker() {
 	session := e.wintunDevice.Session
 	waitEvent := session.ReadWaitEvent()
@@ -851,61 +919,176 @@ func (e *VPNEngine) wintunToUDPWorker() {
 		default:
 		}
 
-		packet, err := session.ReceivePacket()
-		if err != nil {
-			windows.WaitForSingleObject(waitEvent, 100)
-			continue
-		}
-
-		if !shouldDropNoisePacket(packet, fullExit) {
-			if e.relay != nil {
-				e.relay.InspectOutboundWintunPacket(packet)
+		drained := 0
+		for {
+			packet, err := session.ReceivePacket()
+			if err != nil {
+				break
 			}
-			encrypted, encErr := e.crypto.EncryptPacketTo(encBuf, PacketTypeData, packet)
-			if encErr == nil {
-				encBuf = encrypted[:0]
-				if isHost {
-					// Host acts as a Virtual Switch: inspect destination IP bytes directly (no string alloc)
-					d0, d1, d2, d3 := packet[16], packet[17], packet[18], packet[19]
-					if (d0 == 255 && d1 == 255 && d2 == 255 && d3 == 255) || d3 == 255 || d0 >= 224 {
-						e.broadcastRaw(encrypted)
-					} else if d0 == 10 && d1 == 8 && d2 == 0 {
-						if targetAddr := e.peerAddrByOctet[d3].Load(); targetAddr != nil {
-							if conn := e.getUDPConn(); conn != nil {
-								n, wErr := conn.WriteToUDP(encrypted, targetAddr)
-								e.recordUDPWrite(wErr)
-								if wErr == nil {
-									e.bandwidth.AddBytesOut(uint64(n))
+			drained++
+
+			if !shouldDropNoisePacket(packet, fullExit) {
+				// Offload outbound Minecraft Java multicast inspection (224.0.2.60:4445) off the hot path
+				if e.relay != nil && len(packet) >= 28 && packet[9] == 17 &&
+					packet[16] == 224 && packet[17] == 0 && packet[18] == 2 && packet[19] == 60 {
+					pktCopy := make([]byte, len(packet))
+					copy(pktCopy, packet)
+					go e.relay.InspectOutboundWintunPacket(pktCopy)
+				}
+
+				encrypted, encErr := e.crypto.EncryptPacketTo(encBuf, PacketTypeData, packet)
+				if encErr == nil {
+					encBuf = encrypted[:0]
+					if isHost {
+						// Host acts as a Virtual Switch: inspect destination IP bytes directly (no string alloc)
+						d0, d1, d2, d3 := packet[16], packet[17], packet[18], packet[19]
+						if (d0 == 255 && d1 == 255 && d2 == 255 && d3 == 255) || d3 == 255 || d0 >= 224 {
+							e.broadcastRaw(encrypted)
+						} else if d0 == 10 && d1 == 8 && d2 == 0 {
+							if targetAddr := e.peerAddrByOctet[d3].Load(); targetAddr != nil {
+								if conn := e.getUDPConn(); conn != nil {
+									n, wErr := conn.WriteToUDP(encrypted, targetAddr)
+									e.recordUDPWrite(wErr)
+									if wErr == nil {
+										e.bandwidth.AddBytesOut(uint64(n))
+									}
 								}
+							} else if d3 >= 2 && d3 <= 254 {
+								e.dropsNoPeer.Add(1)
 							}
 						}
-					}
-				} else {
-					// Client sends all tunnel traffic to selected best Host endpoint
-					e.peerMu.RLock()
-					hostAddr := e.hostUDPAddr
-					e.peerMu.RUnlock()
-					if conn := e.getUDPConn(); hostAddr != nil && conn != nil {
-						n, wErr := conn.WriteToUDP(encrypted, hostAddr)
-						e.recordUDPWrite(wErr)
-						if wErr == nil {
-							e.bandwidth.AddBytesOut(uint64(n))
+					} else {
+						// Client sends all tunnel traffic to selected best Host endpoint
+						e.peerMu.RLock()
+						hostAddr := e.hostUDPAddr
+						e.peerMu.RUnlock()
+						if conn := e.getUDPConn(); hostAddr != nil && conn != nil {
+							n, wErr := conn.WriteToUDP(encrypted, hostAddr)
+							e.recordUDPWrite(wErr)
+							if wErr == nil {
+								e.bandwidth.AddBytesOut(uint64(n))
+							}
 						}
 					}
 				}
 			}
+
+			session.ReleaseReceivePacket(packet)
+			if drained >= 256 {
+				// Yield briefly to check stopChan on sustained saturation bursts
+				break
+			}
 		}
 
-		session.ReleaseReceivePacket(packet)
+		if drained == 0 {
+			windows.WaitForSingleObject(waitEvent, 100)
+		}
 	}
 }
 
-// udpToWintunWorker receives encrypted UDP datagrams, decrypts them in-place, and handles switching/injection.
+func (e *VPNEngine) ensureControlWorker(isHost bool) {
+	e.ctrlOnce.Do(func() {
+		if e.ctrlCh == nil {
+			e.ctrlCh = make(chan controlPacket, 256)
+		}
+		go e.controlPacketWorker(isHost)
+	})
+}
+
+// controlPacketWorker processes slow control-plane packets (Handshake, Discovery, PeerList, Disconnect)
+// asynchronously so udpToWintunWorker never stalls draining PacketTypeData or PacketTypePing.
+func (e *VPNEngine) controlPacketWorker(isHost bool) {
+	ctrlFwdBuf := make([]byte, 0, HeaderSize+65535)
+	for {
+		select {
+		case <-e.stopChan:
+			return
+		case pkt := <-e.ctrlCh:
+			switch pkt.pType {
+			case PacketTypeDiscovery:
+				ctrlFwdBuf = e.handleInboundDiscoveryPacket(pkt.srcAddr, pkt.payload, ctrlFwdBuf, isHost)
+
+			case PacketTypeHandshake:
+				if isHost {
+					e.handleHostHandshake(pkt.srcAddr, pkt.payload, pkt.senderSalt)
+				}
+
+			case PacketTypeHandshakeAck:
+				e.handleClientHandshakeAck(pkt.srcAddr, pkt.payload)
+
+			case PacketTypePeerList:
+				var peerList []ConnectedPeer
+				if json.Unmarshal(pkt.payload, &peerList) == nil {
+					e.peersMu.Lock()
+					e.clientPeers = peerList
+					e.peersMu.Unlock()
+					if e.eventFunc != nil {
+						e.eventFunc("peers_update", peerList)
+					}
+				}
+
+			case PacketTypeDisconnect:
+				e.handleInboundDisconnectPacket(pkt.srcAddr, pkt.payload, isHost)
+			}
+		}
+	}
+}
+
+func (e *VPNEngine) handleInboundDisconnectPacket(srcAddr *net.UDPAddr, payload []byte, isHost bool) {
+	reason := string(payload)
+	if !isHost {
+		e.log("WARN", "El anfitrión ha cerrado la sala (%s). Desconectando...", reason)
+		if e.eventFunc != nil {
+			e.eventFunc("host_disconnected", DisconnectEvent{
+				Reason:  "HOST_CLOSED",
+				Title:   "Sala finalizada por el anfitrión",
+				Message: "El anfitrión cerró la sala manualmente y finalizó la sesión.",
+			})
+		}
+		go e.Stop()
+		return
+	}
+
+	if srcAddr == nil {
+		return
+	}
+	var oldSalt uint32
+	var hasSalt bool
+	e.peersMu.Lock()
+	ip, exists := e.peersByAddr[srcAddr.String()]
+	peerNick := "Jugador"
+	if exists {
+		if peer, pExists := e.peersByIP[ip]; pExists {
+			peerNick = peer.Nickname
+			oldSalt = peer.LastSenderSalt
+			hasSalt = peer.HasSenderSalt
+		}
+		if parsed := net.ParseIP(ip).To4(); parsed != nil && parsed[0] == 10 && parsed[1] == 8 && parsed[2] == 0 {
+			e.peerAddrByOctet[parsed[3]].Store(nil)
+		}
+		delete(e.peersByIP, ip)
+		delete(e.peersByAddr, srcAddr.String())
+	}
+	e.peersMu.Unlock()
+
+	if exists {
+		if hasSalt && e.crypto != nil {
+			e.crypto.ResetReplayWindow(oldSalt)
+		}
+		e.log("INFO", "Jugador '%s' se ha desconectado de la sala.", peerNick)
+		e.notifyPeersUpdate()
+		e.broadcastPeerList()
+	}
+}
+
+// udpToWintunWorker receives encrypted UDP datagrams, decrypts them in-place, and handles fast-path switching/injection.
 func (e *VPNEngine) udpToWintunWorker() {
 	buf := make([]byte, 65535)
 	decBuf := make([]byte, 0, 65535)
 	fwdBuf := make([]byte, 0, HeaderSize+65535)
+	pongBuf := make([]byte, 0, HeaderSize+256)
 	isHost := e.config.Role == RoleHost
+	e.ensureControlWorker(isHost)
 
 	for {
 		select {
@@ -920,7 +1103,16 @@ func (e *VPNEngine) udpToWintunWorker() {
 		}
 		_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 		n, srcAddr, err := conn.ReadFromUDP(buf)
-		if err != nil || n < HeaderSize {
+		if err != nil {
+			if isTransientUDPReadError(err) {
+				var netErr net.Error
+				if !(errors.As(err, &netErr) && netErr.Timeout()) {
+					e.udpReadTransientErrs.Add(1)
+				}
+			}
+			continue
+		}
+		if n < HeaderSize {
 			continue
 		}
 
@@ -937,15 +1129,33 @@ func (e *VPNEngine) udpToWintunWorker() {
 		// Decrypt packet in-place and capture authenticated senderSalt
 		pType, payload, senderSalt, decErr := e.crypto.DecryptPacketWithSaltTo(decBuf, buf[:n])
 		if decErr != nil {
-			continue // Drop invalid or non-matching password packets
+			if errors.Is(decErr, ErrReplayRejected) {
+				e.dropsReplay.Add(1)
+			} else {
+				e.dropsDecrypt.Add(1)
+			}
+			continue // Drop invalid, replayed, or non-matching password packets
 		}
 		if cap(payload) > cap(decBuf) {
 			decBuf = payload[:0]
 		}
 
-		// Update sender's LastSeen without blindly overriding anti-hairpinning endpoint selection
+		// Update liveness WITHOUT allowing seq==0 probes to hijack peer return routes
 		if isHost {
-			e.updatePeerLastSeen(srcAddr)
+			switch pType {
+			case PacketTypePing:
+				if len(payload) >= 12 && binary.LittleEndian.Uint32(payload[8:12]) > 0 {
+					// Sequenced active heartbeat ping: refresh LastSeen and allow anti-regression migration
+					e.touchOrMigratePeerByTraffic(srcAddr, senderSalt)
+				} else {
+					// Candidate probe (seq == 0 / "PUNCH"): NEVER mutate peer.UDPAddr; only refresh if exact match
+					e.updatePeerLastSeen(srcAddr)
+				}
+			case PacketTypeData:
+				e.touchOrMigratePeerByTraffic(srcAddr, senderSalt)
+			case PacketTypeDiscovery, PacketTypeHandshake:
+				e.updatePeerLastSeen(srcAddr)
+			}
 		} else {
 			e.peerMu.Lock()
 			if e.hostUDPAddr == nil && srcAddr != nil {
@@ -965,6 +1175,7 @@ func (e *VPNEngine) udpToWintunWorker() {
 					if !e.fastValidatePeerSourceIP(srcAddr, payload) {
 						expectedSrcIP, actualSrcIP, srcOK := e.validatePeerSourceIP(srcAddr, payload)
 						if !srcOK {
+							e.dropsAntiSpoof.Add(1)
 							e.netMu.Lock()
 							shouldLogSpoof := time.Since(e.lastSpoofLogAt) > 5*time.Second
 							if shouldLogSpoof {
@@ -1005,6 +1216,8 @@ func (e *VPNEngine) udpToWintunWorker() {
 									e.bandwidth.AddBytesOut(uint64(len(encrypted)))
 								}
 							}
+						} else if d3 >= 2 && d3 <= 254 {
+							e.dropsNoPeer.Add(1)
 						}
 					}
 				} else {
@@ -1014,75 +1227,30 @@ func (e *VPNEngine) udpToWintunWorker() {
 			}
 
 		case PacketTypePing:
-			_ = e.sendDirect(PacketTypePong, payload, srcAddr)
+			// Echo exact payload back to srcAddr in-place (zero allocation, never poisons peer route or error count)
+			if srcAddr != nil && e.crypto != nil {
+				if encrypted, encErr := e.crypto.EncryptPacketTo(pongBuf, PacketTypePong, payload); encErr == nil {
+					pongBuf = encrypted[:0]
+					_, _ = conn.WriteToUDP(encrypted, srcAddr)
+				}
+			}
 
 		case PacketTypePong:
 			e.handleInboundPong(srcAddr, payload)
 
-		case PacketTypeDiscovery:
-			fwdBuf = e.handleInboundDiscoveryPacket(srcAddr, payload, fwdBuf, isHost)
-
-		case PacketTypeHandshake:
-			if isHost {
-				e.handleHostHandshake(srcAddr, payload, senderSalt)
+		case PacketTypeDiscovery, PacketTypeHandshake, PacketTypeHandshakeAck, PacketTypePeerList, PacketTypeDisconnect:
+			payloadCopy := make([]byte, len(payload))
+			copy(payloadCopy, payload)
+			var srcCopy *net.UDPAddr
+			if srcAddr != nil {
+				ipCopy := make(net.IP, len(srcAddr.IP))
+				copy(ipCopy, srcAddr.IP)
+				srcCopy = &net.UDPAddr{IP: ipCopy, Port: srcAddr.Port, Zone: srcAddr.Zone}
 			}
-
-		case PacketTypeHandshakeAck:
-			e.handleClientHandshakeAck(srcAddr, payload)
-
-		case PacketTypePeerList:
-			// Client received peer list broadcast from Host
-			var peerList []ConnectedPeer
-			if json.Unmarshal(payload, &peerList) == nil {
-				e.peersMu.Lock()
-				e.clientPeers = peerList
-				e.peersMu.Unlock()
-				if e.eventFunc != nil {
-					e.eventFunc("peers_update", peerList)
-				}
-			}
-
-		case PacketTypeDisconnect:
-			reason := string(payload)
-			if !isHost {
-				e.log("WARN", "El anfitrión ha cerrado la sala (%s). Desconectando...", reason)
-				if e.eventFunc != nil {
-					e.eventFunc("host_disconnected", DisconnectEvent{
-						Reason:  "HOST_CLOSED",
-						Title:   "Sala finalizada por el anfitrión",
-						Message: "El anfitrión cerró la sala manualmente y finalizó la sesión.",
-					})
-				}
-				go e.Stop()
-			} else {
-				// Host receives client disconnect
-				var oldSalt uint32
-				var hasSalt bool
-				e.peersMu.Lock()
-				ip, exists := e.peersByAddr[srcAddr.String()]
-				peerNick := "Jugador"
-				if exists {
-					if peer, pExists := e.peersByIP[ip]; pExists {
-						peerNick = peer.Nickname
-						oldSalt = peer.LastSenderSalt
-						hasSalt = peer.HasSenderSalt
-					}
-					if parsed := net.ParseIP(ip).To4(); parsed != nil && parsed[0] == 10 && parsed[1] == 8 && parsed[2] == 0 {
-						e.peerAddrByOctet[parsed[3]].Store(nil)
-					}
-					delete(e.peersByIP, ip)
-					delete(e.peersByAddr, srcAddr.String())
-				}
-				e.peersMu.Unlock()
-
-				if exists {
-					if hasSalt && e.crypto != nil {
-						e.crypto.ResetReplayWindow(oldSalt)
-					}
-					e.log("INFO", "Jugador '%s' se ha desconectado de la sala.", peerNick)
-					e.notifyPeersUpdate()
-					e.broadcastPeerList()
-				}
+			select {
+			case e.ctrlCh <- controlPacket{pType: pType, srcAddr: srcCopy, senderSalt: senderSalt, payload: payloadCopy}:
+			default:
+				// Control channel saturated; drop non-critical control frame rather than stalling data plane
 			}
 		}
 	}
@@ -1277,6 +1445,13 @@ func (e *VPNEngine) handleHostHandshake(srcAddr *net.UDPAddr, payload []byte, se
 		_ = e.sendDirect(PacketTypePeerList, listBytes, srcAddr)
 	}
 
+	// Send immediate snapshot of all currently active LAN worlds so newly joined players see worlds right away.
+	if e.relay != nil {
+		for _, ann := range e.relay.GetActiveAnnouncements() {
+			_ = e.sendDirect(PacketTypeDiscovery, ann, srcAddr)
+		}
+	}
+
 	if isNew {
 		e.log("INFO", "Jugador '%s' conectado con IP virtual %s", nick, assignedIP)
 		e.notifyPeersUpdate()
@@ -1419,6 +1594,8 @@ func (e *VPNEngine) writePacketToWintun(payload []byte) {
 	if err == nil {
 		copy(sendPacket, payload)
 		dev.Session.SendPacket(sendPacket)
+	} else {
+		e.dropsWintunFull.Add(1)
 	}
 }
 
@@ -1450,6 +1627,48 @@ func (e *VPNEngine) setPeerOctetAddr(vpnIP string, addr *net.UDPAddr) {
 	}
 }
 
+// maybeMigratePeerAddrLocked updates peer.UDPAddr under e.peersMu while enforcing the anti-regression LAN->WAN rule:
+// if a peer already has an active private LAN route with traffic in the last 5s, never regress it to a public/WAN IP.
+func (e *VPNEngine) maybeMigratePeerAddrLocked(peer *PeerSession, newAddr *net.UDPAddr, now time.Time) bool {
+	if peer == nil || newAddr == nil {
+		return false
+	}
+	newStr := newAddr.String()
+	newIsLAN := isPrivateOrLANAddr(newAddr)
+
+	if peer.UDPAddr != nil && peer.UDPAddr.String() == newStr {
+		peer.LastSeen = now
+		if newIsLAN {
+			peer.LastLANSeen = now
+		}
+		return false
+	}
+
+	if peer.UDPAddr != nil && isPrivateOrLANAddr(peer.UDPAddr) && !newIsLAN {
+		lastLAN := peer.LastLANSeen
+		if lastLAN.IsZero() {
+			lastLAN = peer.LastSeen
+		}
+		if now.Sub(lastLAN) < 5*time.Second {
+			// Keep the healthy LAN return path; do not regress to WAN hairpinning
+			peer.LastSeen = now
+			return false
+		}
+	}
+
+	if peer.UDPAddr != nil {
+		delete(e.peersByAddr, peer.UDPAddr.String())
+	}
+	peer.UDPAddr = newAddr
+	peer.LastSeen = now
+	if newIsLAN {
+		peer.LastLANSeen = now
+	}
+	e.peersByAddr[newStr] = peer.VPNIP
+	e.setPeerOctetAddr(peer.VPNIP, newAddr)
+	return true
+}
+
 // assignOrUpdateClient allocates or refreshes a virtual IP for a client keyed by ClientID.
 // Returns the assigned virtual IP, true if newly connected, or an error if the room pool is full.
 func (e *VPNEngine) assignOrUpdateClient(addr *net.UDPAddr, clientID string, nickname string, hw HardwareInfo) (string, bool, error) {
@@ -1460,24 +1679,19 @@ func (e *VPNEngine) assignOrUpdateClient(addr *net.UDPAddr, clientID string, nic
 	e.peersMu.Lock()
 	defer e.peersMu.Unlock()
 
+	now := time.Now()
 	addrStr := addr.String()
 
 	// 1. Match existing peer strictly by unique per-session ClientID (prevents nickname hijacking)
 	if clientID != "" {
 		for ip, peer := range e.peersByIP {
 			if peer.ClientID == clientID {
-				if peer.UDPAddr != nil && peer.UDPAddr.String() != addrStr {
-					delete(e.peersByAddr, peer.UDPAddr.String())
-				}
-				peer.UDPAddr = addr
-				peer.LastSeen = time.Now()
+				e.maybeMigratePeerAddrLocked(peer, addr, now)
 				peer.Status = "online"
 				peer.Nickname = nickname
 				if hw.CPU != "" {
 					peer.Hardware = hw
 				}
-				e.peersByAddr[addrStr] = ip
-				e.setPeerOctetAddr(ip, addr)
 				return ip, false, nil
 			}
 		}
@@ -1490,7 +1704,10 @@ func (e *VPNEngine) assignOrUpdateClient(addr *net.UDPAddr, clientID string, nic
 				if peer.ClientID == "" {
 					peer.ClientID = clientID
 				}
-				peer.LastSeen = time.Now()
+				peer.LastSeen = now
+				if isPrivateOrLANAddr(addr) {
+					peer.LastLANSeen = now
+				}
 				peer.Status = "online"
 				peer.Nickname = nickname
 				if hw.CPU != "" {
@@ -1554,14 +1771,19 @@ func (e *VPNEngine) assignOrUpdateClient(addr *net.UDPAddr, clientID string, nic
 		}(hw.PublicIP, assigned)
 	}
 
+	var lastLAN time.Time
+	if isPrivateOrLANAddr(addr) {
+		lastLAN = now
+	}
 	session := &PeerSession{
-		ClientID: clientID,
-		Nickname: nickname,
-		VPNIP:    assigned,
-		UDPAddr:  addr,
-		LastSeen: time.Now(),
-		Status:   "online",
-		Hardware: hw,
+		ClientID:    clientID,
+		Nickname:    nickname,
+		VPNIP:       assigned,
+		UDPAddr:     addr,
+		LastSeen:    now,
+		LastLANSeen: lastLAN,
+		Status:      "online",
+		Hardware:    hw,
 	}
 
 	e.peersByIP[assigned] = session
@@ -1592,15 +1814,58 @@ func (e *VPNEngine) trackPeerSenderSalt(vpnIP string, senderSalt uint32) {
 }
 
 
+// touchOrMigratePeerByTraffic updates LastSeen for authenticated active traffic (PacketTypeData or sequenced Ping)
+// and safely migrates peer.UDPAddr only when allowed by the anti-regression LAN->WAN rule.
+func (e *VPNEngine) touchOrMigratePeerByTraffic(addr *net.UDPAddr, senderSalt uint32) {
+	if addr == nil {
+		return
+	}
+	now := time.Now()
+	recoveredNick := ""
+	addrStr := addr.String()
+
+	e.peersMu.Lock()
+	var targetPeer *PeerSession
+	if ip, exists := e.peersByAddr[addrStr]; exists {
+		targetPeer = e.peersByIP[ip]
+	} else if senderSalt != 0 {
+		for _, peer := range e.peersByIP {
+			if peer != nil && peer.HasSenderSalt && peer.LastSenderSalt == senderSalt {
+				targetPeer = peer
+				break
+			}
+		}
+	}
+
+	if targetPeer != nil {
+		e.maybeMigratePeerAddrLocked(targetPeer, addr, now)
+		if targetPeer.Status == "reconnecting" {
+			targetPeer.Status = "online"
+			recoveredNick = targetPeer.Nickname
+		}
+	}
+	e.peersMu.Unlock()
+
+	if recoveredNick != "" {
+		e.log("OK", "Jugador '%s' recuperó la señal y volvió a la sala.", recoveredNick)
+		e.notifyPeersUpdate()
+		e.broadcastPeerList()
+	}
+}
+
 func (e *VPNEngine) updatePeerLastSeen(addr *net.UDPAddr) {
 	if addr == nil {
 		return
 	}
+	now := time.Now()
 	recoveredNick := ""
 	e.peersMu.Lock()
 	if ip, exists := e.peersByAddr[addr.String()]; exists {
 		if peer, pExists := e.peersByIP[ip]; pExists {
-			peer.LastSeen = time.Now()
+			peer.LastSeen = now
+			if isPrivateOrLANAddr(addr) {
+				peer.LastLANSeen = now
+			}
 			if peer.Status == "reconnecting" {
 				peer.Status = "online"
 				recoveredNick = peer.Nickname
@@ -1723,6 +1988,20 @@ func (e *VPNEngine) sendDirect(packetType byte, payload []byte, dst *net.UDPAddr
 	}
 	_, err = conn.WriteToUDP(encrypted, dst)
 	e.recordUDPWrite(err)
+	return err
+}
+
+// sendDirectNoErrCount sends a candidate probe/punch without counting unreachable candidates as tunnel failure.
+func (e *VPNEngine) sendDirectNoErrCount(packetType byte, payload []byte, dst *net.UDPAddr) error {
+	conn := e.getUDPConn()
+	if conn == nil || dst == nil || e.crypto == nil {
+		return nil
+	}
+	encrypted, err := e.crypto.EncryptPacket(packetType, payload)
+	if err != nil {
+		return err
+	}
+	_, err = conn.WriteToUDP(encrypted, dst)
 	return err
 }
 
@@ -2208,7 +2487,7 @@ func (e *VPNEngine) hostMaintenanceWorker() {
 			e.peersMu.Lock()
 			for ip, peer := range e.peersByIP {
 				silence := now.Sub(peer.LastSeen)
-				if silence > 65*time.Second {
+				if silence > 45*time.Second {
 					expiredNicks = append(expiredNicks, peer.Nickname)
 					if peer.HasSenderSalt {
 						expiredSalts = append(expiredSalts, peer.LastSenderSalt)
@@ -2217,7 +2496,7 @@ func (e *VPNEngine) hostMaintenanceWorker() {
 					delete(e.peersByAddr, peer.UDPAddr.String())
 					delete(e.peersByIP, ip)
 					changed = true
-				} else if silence > 10*time.Second {
+				} else if silence > 15*time.Second {
 					if peer.Status != "reconnecting" {
 						peer.Status = "reconnecting"
 						reconnectingNicks = append(reconnectingNicks, peer.Nickname)
@@ -2333,7 +2612,7 @@ func (e *VPNEngine) clientPingWorker() {
 			}
 			udpBroken := e.consecutiveUDPErr.Load() >= 3 && time.Since(time.Unix(e.lastUDPErrUnix.Load(), 0)) < 5*time.Second
 
-			if silence > 4*time.Second || udpBroken {
+			if silence > 12*time.Second || udpBroken {
 				nowUnix := time.Now().Unix()
 				enteredRecovery := e.reconnectingSince.CompareAndSwap(0, nowUnix)
 				reconStart := e.reconnectingSince.Load()
@@ -2357,7 +2636,7 @@ func (e *VPNEngine) clientPingWorker() {
 					e.notifyClientPeers(e.getLocalIP())
 				}
 
-				// Actively attempt P2P & signaling recovery while waiting
+				// Actively attempt P2P & signaling recovery without touching or restarting Wintun
 				if ticks%8 == 0 {
 					e.sendClientHandshake()
 				}
@@ -2404,8 +2683,29 @@ func (e *VPNEngine) clientPingWorker() {
 			binary.LittleEndian.PutUint32(buf[8:12], seq)
 			_ = e.broadcastTunnelPacket(PacketTypePing, buf[:])
 
-			// Periodically probe alternate candidates (anti-hairpinning LAN upgrade & smooth roaming)
-			if ticks%16 == 0 || silence > 2*time.Second {
+			// Stop probing alternate candidates while active link is healthy (prevents flapping and ICMP resets)
+			routeType, _ := e.routeTypeVal.Load().(string)
+			isLAN := routeType == "LAN Directa"
+			curPing := e.pingMs.Load()
+			curJitter := math.Float64frombits(e.jitterBits.Load())
+			lastPongAt := e.lastPongNano.Load()
+			lastPongAge := time.Duration(0)
+			if lastPongAt > 0 {
+				lastPongAge = now.Sub(time.Unix(0, lastPongAt))
+			} else {
+				lastPongAge = silence
+			}
+
+			degraded := lossPct >= 5.0 || curJitter > 50.0 || lastPongAge > 3*time.Second || silence > 3*time.Second
+			healthy := (isLAN || curPing < 40) && lossPct < 2.0 && lastPongAge < 3*time.Second && curJitter <= 50.0
+
+			if degraded && ticks%16 == 0 {
+				e.probeAlternateCandidates()
+			} else if !healthy && !isLAN && ticks%200 == 0 {
+				// Passive check every 60s only when NOT already on LAN Directa
+				e.probeAlternateCandidates()
+			} else if !isLAN && ticks%200 == 0 {
+				// Very infrequent passive LAN upgrade check every 60s when on WAN
 				e.probeAlternateCandidates()
 			}
 		}
@@ -2421,7 +2721,7 @@ func (e *VPNEngine) probeAllCandidates() {
 	e.peerMu.RUnlock()
 	for _, addr := range cands {
 		if addr != nil {
-			_ = e.sendDirect(PacketTypePing, payload[:], addr)
+			_ = e.sendDirectNoErrCount(PacketTypePing, payload[:], addr)
 		}
 	}
 }
@@ -2441,25 +2741,56 @@ func (e *VPNEngine) probeAlternateCandidates() {
 	}
 	for _, addr := range cands {
 		if addr != nil && addr.String() != activeStr {
-			_ = e.sendDirect(PacketTypePing, payload[:], addr)
+			_ = e.sendDirectNoErrCount(PacketTypePing, payload[:], addr)
 		}
 	}
 }
 
-// telemetryTickWorker updates throughput statistics and emits data to UI.
+// telemetryTickWorker updates throughput statistics, emits data to UI, and logs internal drop deltas every 10s.
 func (e *VPNEngine) telemetryTickWorker() {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
+
+	ticks := 0
+	var prevDecrypt, prevReplay, prevSpoof, prevWintun, prevNoPeer, prevUDPRead uint64
 
 	for {
 		select {
 		case <-e.stopChan:
 			return
 		case <-ticker.C:
+			ticks++
 			e.bandwidth.UpdateTick()
 			if e.eventFunc != nil {
 				stats := e.GetStats()
 				e.eventFunc("telemetry_update", stats)
+			}
+
+			if ticks%10 == 0 {
+				curDecrypt := e.dropsDecrypt.Load()
+				curReplay := e.dropsReplay.Load()
+				curSpoof := e.dropsAntiSpoof.Load()
+				curWintun := e.dropsWintunFull.Load()
+				curNoPeer := e.dropsNoPeer.Load()
+				curUDPRead := e.udpReadTransientErrs.Load()
+
+				dDec := curDecrypt - prevDecrypt
+				dRep := curReplay - prevReplay
+				dSpf := curSpoof - prevSpoof
+				dWin := curWintun - prevWintun
+				dNoP := curNoPeer - prevNoPeer
+				dUDP := curUDPRead - prevUDPRead
+
+				if dDec > 0 || dRep > 0 || dSpf > 0 || dWin > 0 || dNoP > 0 || dUDP > 0 {
+					e.log("WARN", "Diagnóstico de drops (últimos 10s): decrypt=%d replay=%d antiSpoof=%d wintunFull=%d noPeer=%d udpTransient=%d",
+						dDec, dRep, dSpf, dWin, dNoP, dUDP)
+					prevDecrypt = curDecrypt
+					prevReplay = curReplay
+					prevSpoof = curSpoof
+					prevWintun = curWintun
+					prevNoPeer = curNoPeer
+					prevUDPRead = curUDPRead
+				}
 			}
 		}
 	}

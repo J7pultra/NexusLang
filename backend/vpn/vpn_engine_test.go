@@ -277,7 +277,7 @@ func TestSmartEndpointSelection_LANVsPublicAndRoaming(t *testing.T) {
 		t.Fatalf("expected LAN endpoint to remain active, got switched=%v active=%v", switched, active)
 	}
 
-	// 4. Test hysteresis & failover on WAN endpoints
+	// 4. Test strict 3-pong hysteresis, 10s cooldown & stale failover on WAN endpoints
 	e2 := NewVPNEngine(nil, nil)
 	e2.config.Role = RoleClient
 	e2.registerCandidate(pubAddr, "public")
@@ -289,13 +289,28 @@ func TestSmartEndpointSelection_LANVsPublicAndRoaming(t *testing.T) {
 	if switched || active.String() != pubAddr.String() {
 		t.Fatalf("expected hysteresis to prevent flapping on 2ms difference, switched=%v active=%v", switched, active)
 	}
-	// Significantly faster consistently (30ms vs 60ms) SHOULD roam smoothly once EWMA confirms
-	e2.recordCandidatePong(pubAltAddr, 30000, now.Add(100*time.Millisecond))
-	switched, active, _ = e2.recordCandidatePong(pubAltAddr, 30000, now.Add(150*time.Millisecond))
-	if !switched || active.String() != pubAltAddr.String() {
-		t.Fatalf("expected smooth roaming to faster endpoint (30ms vs 60ms), switched=%v active=%v", switched, active)
+	// First two significantly faster pongs (30ms vs 60ms) must NOT switch yet (needs 3 consecutive)
+	switched, active, _ = e2.recordCandidatePong(pubAltAddr, 30000, now.Add(100*time.Millisecond))
+	if switched || active.String() != pubAddr.String() {
+		t.Fatalf("expected 1st better pong not to switch yet, switched=%v active=%v", switched, active)
 	}
-	// Stale failover (>3s silence on pubAltAddr) switches back to responding pubAddr
+	switched, active, _ = e2.recordCandidatePong(pubAltAddr, 30000, now.Add(150*time.Millisecond))
+	if switched || active.String() != pubAddr.String() {
+		t.Fatalf("expected 2nd better pong not to switch yet, switched=%v active=%v", switched, active)
+	}
+	// 3rd consecutive significantly faster pong (>=15ms / >=25% better) switches smoothly
+	switched, active, _ = e2.recordCandidatePong(pubAltAddr, 30000, now.Add(200*time.Millisecond))
+	if !switched || active.String() != pubAltAddr.String() {
+		t.Fatalf("expected smooth roaming after 3 consecutive faster pongs, switched=%v active=%v", switched, active)
+	}
+	// Cooldown (10s) blocks immediate switch-back while current is still fresh
+	for k := 1; k <= 3; k++ {
+		switched, active, _ = e2.recordCandidatePong(pubAddr, 10000, now.Add(time.Duration(250+k*50)*time.Millisecond))
+		if switched || active.String() != pubAltAddr.String() {
+			t.Fatalf("expected 10s migration cooldown to block flapping, switched=%v active=%v", switched, active)
+		}
+	}
+	// Stale failover (>3s silence on pubAltAddr) switches immediately to healthy pubAddr
 	switched, active, _ = e2.recordCandidatePong(pubAddr, 55000, now.Add(4*time.Second))
 	if !switched || active.String() != pubAddr.String() {
 		t.Fatalf("expected failover to healthy pubAddr after >3s silence, switched=%v active=%v", switched, active)

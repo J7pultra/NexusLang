@@ -21,11 +21,13 @@ import (
 )
 
 const (
-	MinecraftMulticastAddr = "224.0.2.60:4445"
-	MinecraftJavaPort      = 4445
-	MinecraftBedrockPort   = 19132
-	SourceEnginePort       = 27015
-	maxGamesPerPeer        = 4
+	MinecraftMulticastAddr   = "224.0.2.60:4445"
+	MinecraftJavaPort        = 4445
+	MinecraftBedrockPort     = 19132
+	SourceEnginePort         = 27015
+	maxGamesPerPeer          = 4
+	remoteGameTTL            = 25 * time.Second
+	localRebroadcastInterval = 3 * time.Second
 )
 
 // LANGameEvent represents a detected LAN game (Minecraft Java, Bedrock, L4D2, etc.)
@@ -91,13 +93,15 @@ type LANDiscoveryRelay struct {
 }
 
 type localGameSession struct {
-	gameCode     string
-	gameTitle    string
-	port         int
-	motd         string
-	hostIP       string
-	hostNickname string
-	lastSeen     time.Time
+	gameCode        string
+	gameTitle       string
+	port            int
+	motd            string
+	hostIP          string
+	hostNickname    string
+	rawPayload      []byte
+	lastSeen        time.Time
+	lastRebroadcast time.Time
 }
 
 type tcpBridgeSession struct {
@@ -109,6 +113,16 @@ type tcpBridgeSession struct {
 	targetIP   string
 	connsMu    sync.Mutex
 	conns      map[net.Conn]struct{}
+}
+
+func (b *tcpBridgeSession) activeConnCount() int {
+	if b == nil {
+		return 0
+	}
+	b.connsMu.Lock()
+	n := len(b.conns)
+	b.connsMu.Unlock()
+	return n
 }
 
 type remoteGameSession struct {
@@ -782,14 +796,22 @@ func (r *LANDiscoveryRelay) handleLocalGameDetected(gameCode, gameTitle, motd st
 		r.dedupMu.Unlock()
 		return
 	}
+	rawCopy := make([]byte, len(rawPayload))
+	copy(rawCopy, rawPayload)
+	var prevRebroadcast time.Time
+	if cur, ok := r.localGames[dedupKey]; ok && cur != nil {
+		prevRebroadcast = cur.lastRebroadcast
+	}
 	r.localGames[dedupKey] = &localGameSession{
-		gameCode:     gameCode,
-		gameTitle:    gameTitle,
-		port:         port,
-		motd:         motd,
-		hostIP:       hostIP,
-		hostNickname: hostNick,
-		lastSeen:     now,
+		gameCode:        gameCode,
+		gameTitle:       gameTitle,
+		port:            port,
+		motd:            motd,
+		hostIP:          hostIP,
+		hostNickname:    hostNick,
+		rawPayload:      rawCopy,
+		lastSeen:        now,
+		lastRebroadcast: prevRebroadcast,
 	}
 	r.localGamesMu.Unlock()
 
@@ -811,6 +833,11 @@ func (r *LANDiscoveryRelay) handleLocalGameDetected(gameCode, gameTitle, motd st
 	shouldSendTunnel := canSendTunnel && (lastTunnel.IsZero() || now.Sub(lastTunnel) >= 1400*time.Millisecond)
 	if shouldSendTunnel {
 		r.lastTunnelSent[dedupKey] = now
+		r.localGamesMu.Lock()
+		if cur, ok := r.localGames[dedupKey]; ok && cur != nil {
+			cur.lastRebroadcast = now
+		}
+		r.localGamesMu.Unlock()
 	}
 	r.dedupMu.Unlock()
 
@@ -847,6 +874,160 @@ func (r *LANDiscoveryRelay) handleLocalGameDetected(gameCode, gameTitle, motd st
 	}
 }
 
+// GetActiveAnnouncements returns a serialized snapshot of all currently active local and remote worlds
+// so newly connected clients receive active worlds immediately upon completing the handshake.
+func (r *LANDiscoveryRelay) GetActiveAnnouncements() [][]byte {
+	var out [][]byte
+
+	r.localGamesMu.Lock()
+	for _, sess := range r.localGames {
+		if sess == nil || !isValidTCPUDPPort(sess.port) {
+			continue
+		}
+		msg := LANDiscoveryMessage{
+			Action:       "announce",
+			Game:         sess.gameCode,
+			HostIP:       sess.hostIP,
+			HostNickname: sess.hostNickname,
+			Port:         sess.port,
+			MOTD:         sess.motd,
+			RawPayload:   sess.rawPayload,
+		}
+		if data, err := json.Marshal(msg); err == nil {
+			out = append(out, data)
+		}
+	}
+	r.localGamesMu.Unlock()
+
+	r.remoteGamesMu.RLock()
+	for _, sess := range r.remoteGames {
+		if sess == nil || !isValidTCPUDPPort(sess.msg.Port) {
+			continue
+		}
+		m := sess.msg
+		m.Action = "announce"
+		if data, err := json.Marshal(m); err == nil {
+			out = append(out, data)
+		}
+	}
+	r.remoteGamesMu.RUnlock()
+
+	return out
+}
+
+// checkLocalGamesOnce evaluates active local worlds: for Minecraft Java it verifies via GetExtendedTcpTable
+// whether the game's TCP port is still open by an external PID before ever expiring it, renewing and
+// rebroadcasting every 3s while the TCP listener remains alive.
+func (r *LANDiscoveryRelay) checkLocalGamesOnce(now time.Time) {
+	type candidate struct {
+		key  string
+		sess *localGameSession
+	}
+	r.localGamesMu.Lock()
+	snapshot := make([]candidate, 0, len(r.localGames))
+	for k, s := range r.localGames {
+		if s != nil {
+			copySess := *s
+			snapshot = append(snapshot, candidate{key: k, sess: &copySess})
+		}
+	}
+	r.localGamesMu.Unlock()
+
+	r.mu.Lock()
+	tcpVerify := r.tcpPortVerifier
+	allowPublish := r.allowLocalPublish
+	r.mu.Unlock()
+
+	var expired []*localGameSession
+	var toRebroadcast []*localGameSession
+
+	for _, c := range snapshot {
+		sess := c.sess
+		age := now.Sub(sess.lastSeen)
+		if sess.gameCode == "minecraft_java" {
+			if age > 5*time.Second {
+				// Never expire a Minecraft Java world while its external TCP listener is still open!
+				stillOpen := tcpVerify != nil && tcpVerify(sess.port)
+				if stillOpen {
+					r.localGamesMu.Lock()
+					if cur, ok := r.localGames[c.key]; ok && cur != nil {
+						cur.lastSeen = now
+						if now.Sub(cur.lastRebroadcast) >= localRebroadcastInterval {
+							cur.lastRebroadcast = now
+							reb := *cur
+							toRebroadcast = append(toRebroadcast, &reb)
+						}
+					}
+					r.localGamesMu.Unlock()
+					continue
+				}
+				r.localGamesMu.Lock()
+				if cur, ok := r.localGames[c.key]; ok && cur != nil && now.Sub(cur.lastSeen) > 5*time.Second {
+					expired = append(expired, cur)
+					delete(r.localGames, c.key)
+				}
+				r.localGamesMu.Unlock()
+				continue
+			}
+
+			// Steady keepalive rebroadcast every 3s even if UDP 4445 had brief jitter
+			if now.Sub(sess.lastRebroadcast) >= localRebroadcastInterval {
+				r.localGamesMu.Lock()
+				if cur, ok := r.localGames[c.key]; ok && cur != nil {
+					cur.lastRebroadcast = now
+					reb := *cur
+					toRebroadcast = append(toRebroadcast, &reb)
+				}
+				r.localGamesMu.Unlock()
+			}
+		} else if age > 15*time.Second {
+			r.localGamesMu.Lock()
+			if cur, ok := r.localGames[c.key]; ok && cur != nil && now.Sub(cur.lastSeen) > 15*time.Second {
+				expired = append(expired, cur)
+				delete(r.localGames, c.key)
+			}
+			r.localGamesMu.Unlock()
+		}
+	}
+
+	canPublish := allowPublish == nil || allowPublish()
+	for _, sess := range toRebroadcast {
+		if !canPublish {
+			continue
+		}
+		if r.sendToTunnel != nil {
+			msg := LANDiscoveryMessage{
+				Action:       "announce",
+				Game:         sess.gameCode,
+				HostIP:       sess.hostIP,
+				HostNickname: sess.hostNickname,
+				Port:         sess.port,
+				MOTD:         sess.motd,
+				RawPayload:   sess.rawPayload,
+			}
+			if data, err := json.Marshal(msg); err == nil {
+				_ = r.sendToTunnel(PacketTypeDiscovery, data)
+			}
+		}
+		if r.onGameFound != nil {
+			r.onGameFound(LANGameEvent{
+				Game:         sess.gameTitle,
+				MOTD:         sess.motd,
+				Port:         sess.port,
+				HostIP:       sess.hostIP,
+				HostNickname: sess.hostNickname,
+				IsLocal:      true,
+				DetectedAt:   now.Format("15:04:05"),
+				ShouldLog:    false,
+			})
+		}
+	}
+
+	for _, sess := range expired {
+		r.expireLocalGame(sess)
+	}
+}
+
 func (r *LANDiscoveryRelay) monitorLocalGames() {
 	ticker := time.NewTicker(1500 * time.Millisecond)
 	defer ticker.Stop()
@@ -856,19 +1037,7 @@ func (r *LANDiscoveryRelay) monitorLocalGames() {
 		case <-r.stopChan:
 			return
 		case <-ticker.C:
-			var expired []*localGameSession
-			r.localGamesMu.Lock()
-			for k, sess := range r.localGames {
-				if time.Since(sess.lastSeen) > 5*time.Second {
-					expired = append(expired, sess)
-					delete(r.localGames, k)
-				}
-			}
-			r.localGamesMu.Unlock()
-
-			for _, sess := range expired {
-				r.expireLocalGame(sess)
-			}
+			r.checkLocalGamesOnce(time.Now())
 		}
 	}
 }
@@ -1285,7 +1454,7 @@ func (r *LANDiscoveryRelay) HandleInboundDiscovery(payload []byte) {
 		r.dedupMu.Unlock()
 
 		if msg.Game == "minecraft_java" {
-			r.closeRemoteTCPBridge(msg.HostIP, msg.Port)
+			r.closeRemoteTCPBridgeSoft(msg.HostIP, msg.Port, true)
 		}
 		r.mu.Lock()
 		expCb := r.onGameExpired
@@ -1382,7 +1551,7 @@ func (r *LANDiscoveryRelay) HandleInboundDiscovery(payload []byte) {
 	r.remoteGamesMu.Unlock()
 
 	for _, oldPort := range staleBridges {
-		r.closeRemoteTCPBridge(msg.HostIP, oldPort)
+		r.closeRemoteTCPBridgeSoft(msg.HostIP, oldPort, true)
 	}
 
 	// For Minecraft Java: ensure loopback-bound TCP bridge to friend's VPN IP (collision-safe)
@@ -1420,8 +1589,14 @@ func (r *LANDiscoveryRelay) runGameBroadcastLoop(ctx context.Context, key string
 			sess, exists := r.remoteGames[key]
 			r.remoteGamesMu.RUnlock()
 
-			if !exists || time.Since(sess.lastSeen) > 6500*time.Millisecond {
-				// Expired LAN world: clean up remote session and stale TCP bridge
+			if !exists || time.Since(sess.lastSeen) > remoteGameTTL {
+				// Never tear down an in-progress game bridge while active TCP streams are still connected!
+				if msg.Game == "minecraft_java" && r.hasActiveRemoteBridgeConns(msg.HostIP, msg.Port) {
+					r.dispatchSingleBroadcast(msg, localPort)
+					continue
+				}
+
+				// Expired LAN world with 0 active connections: clean up remote session and listener gracefully
 				r.remoteGamesMu.Lock()
 				delete(r.remoteGames, key)
 				r.remoteGamesMu.Unlock()
@@ -1432,7 +1607,7 @@ func (r *LANDiscoveryRelay) runGameBroadcastLoop(ctx context.Context, key string
 				r.dedupMu.Unlock()
 
 				if msg.Game == "minecraft_java" {
-					r.closeRemoteTCPBridge(msg.HostIP, msg.Port)
+					r.closeRemoteTCPBridgeSoft(msg.HostIP, msg.Port, false)
 				}
 				r.mu.Lock()
 				expCb := r.onGameExpired
@@ -1574,7 +1749,7 @@ func (r *LANDiscoveryRelay) broadcastLocallySource(payload []byte) {
 	}
 }
 
-// closeTCPBridge stops and removes an active TCP bridge for the given local port.
+// closeTCPBridge stops accepting new connections on the given local port without severing live game streams.
 func (r *LANDiscoveryRelay) closeTCPBridge(port int) {
 	r.mu.Lock()
 	bridge, exists := r.activeBridges[port]
@@ -1586,28 +1761,54 @@ func (r *LANDiscoveryRelay) closeTCPBridge(port int) {
 	}
 	r.mu.Unlock()
 
-	closeBridgeSession(bridge)
+	closeBridgeListenerOnly(bridge)
+}
+
+// hasActiveRemoteBridgeConns reports whether a remote peer's TCP bridge currently has live game connections.
+func (r *LANDiscoveryRelay) hasActiveRemoteBridgeConns(hostIP string, remotePort int) bool {
+	bridgeKey := fmt.Sprintf("%s:%d", hostIP, remotePort)
+	r.mu.Lock()
+	bridge := r.remoteBridges[bridgeKey]
+	r.mu.Unlock()
+	return bridge != nil && bridge.activeConnCount() > 0
+}
+
+// closeRemoteTCPBridgeSoft closes ONLY the TCP listener (never killing active in-game TCP connections).
+// When forceListenerClose is false (TTL expiry), the bridge is kept intact if any active connection exists.
+func (r *LANDiscoveryRelay) closeRemoteTCPBridgeSoft(hostIP string, remotePort int, forceListenerClose bool) {
+	bridgeKey := fmt.Sprintf("%s:%d", hostIP, remotePort)
+	r.mu.Lock()
+	bridge, exists := r.remoteBridges[bridgeKey]
+	if !exists || bridge == nil {
+		r.mu.Unlock()
+		return
+	}
+	if !forceListenerClose && bridge.activeConnCount() > 0 {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.remoteBridges, bridgeKey)
+	if cur, ok := r.activeBridges[bridge.localPort]; ok && cur == bridge {
+		delete(r.activeBridges, bridge.localPort)
+	}
+	r.mu.Unlock()
+
+	// Close ONLY the listener so ongoing Minecraft sessions are never forcibly severed.
+	closeBridgeListenerOnly(bridge)
 }
 
 // closeRemoteTCPBridge stops and removes only the specific remote peer's TCP bridge (collision-safe).
 func (r *LANDiscoveryRelay) closeRemoteTCPBridge(hostIP string, remotePort int) {
-	bridgeKey := fmt.Sprintf("%s:%d", hostIP, remotePort)
-	r.mu.Lock()
-	bridge, exists := r.remoteBridges[bridgeKey]
-	if exists {
-		delete(r.remoteBridges, bridgeKey)
-		if bridge != nil {
-			if cur, ok := r.activeBridges[bridge.localPort]; ok && cur == bridge {
-				delete(r.activeBridges, bridge.localPort)
-			}
-		}
-	}
-	r.mu.Unlock()
+	r.closeRemoteTCPBridgeSoft(hostIP, remotePort, true)
+}
 
-	if !exists {
+func closeBridgeListenerOnly(bridge *tcpBridgeSession) {
+	if bridge == nil {
 		return
 	}
-	closeBridgeSession(bridge)
+	if bridge.listener != nil {
+		_ = bridge.listener.Close()
+	}
 }
 
 func closeBridgeSession(bridge *tcpBridgeSession) {
@@ -1625,8 +1826,9 @@ func closeBridgeSession(bridge *tcpBridgeSession) {
 	bridge.connsMu.Unlock()
 }
 
-// ensureHostLoopbackForwarder checks if a Host's game is listening ONLY on loopback (127.0.0.1 / ::1)
-// and, if so, bridges hostIP:port -> loopback:port so VPN clients don't hit Connection Refused (10061).
+// ensureHostLoopbackForwarder checks via native GetExtendedTcpTable whether a Host's game is listening
+// EXCLUSIVELY on loopback (127.0.0.1 / ::1). If the game already listens on 0.0.0.0, [::], or hostIP,
+// NO forwarder is ever bound on hostIP:port so incoming players connect directly without port hijacking.
 func (r *LANDiscoveryRelay) ensureHostLoopbackForwarder(hostIP string, port int) {
 	if hostIP == "" || hostIP == "127.0.0.1" || port <= 0 {
 		return
@@ -1638,41 +1840,8 @@ func (r *LANDiscoveryRelay) ensureHostLoopbackForwarder(hostIP string, port int)
 	}
 	r.mu.Unlock()
 
-	cmd := exec.Command("netstat", "-ano", "-p", "TCP")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	out, err := cmd.Output()
-	if err != nil {
-		return
-	}
-
-	portSuffix := fmt.Sprintf(":%d", port)
-	hasWildcardOrVPN := false
-	loopbackTarget := ""
-	for _, line := range strings.Split(string(out), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 4 || !strings.EqualFold(fields[0], "TCP") {
-			continue
-		}
-		state := strings.ToUpper(fields[3])
-		if state != "LISTENING" {
-			continue
-		}
-		localAddr := fields[1]
-		if !strings.HasSuffix(localAddr, portSuffix) {
-			continue
-		}
-		if strings.HasPrefix(localAddr, "0.0.0.0:") || strings.HasPrefix(localAddr, "[::]:") || strings.HasPrefix(localAddr, hostIP+":") {
-			hasWildcardOrVPN = true
-			break
-		}
-		if strings.HasPrefix(localAddr, "127.0.0.1:") {
-			loopbackTarget = "127.0.0.1"
-		} else if strings.HasPrefix(localAddr, "[::1]:") && loopbackTarget == "" {
-			loopbackTarget = "::1"
-		}
-	}
-
-	if hasWildcardOrVPN || loopbackTarget == "" {
+	hasWildcardOrVPN, loopbackTarget, hasExternal := inspectHostTCPPortBinding(port, hostIP)
+	if !hasExternal || hasWildcardOrVPN || loopbackTarget == "" {
 		return
 	}
 

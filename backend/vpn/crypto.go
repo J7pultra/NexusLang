@@ -36,6 +36,9 @@ const (
 	maxTrackedReplayPeers = 1024
 )
 
+// ErrReplayRejected is returned when an authenticated packet fails the 2048-packet anti-replay window.
+var ErrReplayRejected = errors.New("replayed or out-of-window packet rejected")
+
 // ReplayWindow implements a 2048-packet sliding anti-replay window (RFC 6479) per sender in O(1) with zero heap allocations.
 type ReplayWindow struct {
 	mu           sync.Mutex
@@ -228,7 +231,7 @@ func (c *CryptoEngine) DecryptPacketWithSaltTo(dst []byte, wirePacket []byte) (b
 
 	win := c.getOrCreateWindow(senderSalt)
 	if !win.CheckAndAccept(seq) {
-		return 0, nil, 0, errors.New("replayed or out-of-window packet rejected")
+		return 0, nil, 0, ErrReplayRejected
 	}
 
 	return packetType, plaintext, senderSalt, nil

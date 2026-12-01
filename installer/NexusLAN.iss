@@ -5,7 +5,7 @@
 ; ============================================================================
 
 #define MyAppName "NexusLAN"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.0.1"
 #define MyAppPublisher "NexusLAN"
 #define MyAppURL "https://github.com/J7pultra/NexusLang"
 #define MyAppExeName "NexusLAN.exe"
