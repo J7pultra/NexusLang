@@ -294,9 +294,10 @@ func (c *NATCoordinator) Stop() {
 	port := c.localUDPPort
 	c.mu.Unlock()
 
-	// Send encrypted disconnect signal to broker so peers are immediately alerted
+	// Only the Host publishes room-closing disconnect signal and clears retained broker presence.
+	// Clients leaving must NOT broadcast disconnect messages onto the shared room signaling topic.
 	if conn != nil {
-		if crypto != nil {
+		if c.role == "HOST" && crypto != nil {
 			discMsg := SignalingMessage{
 				Type:      "disconnect",
 				SenderID:  c.senderID,
@@ -308,10 +309,7 @@ func (c *NATCoordinator) Stop() {
 				if sealed, sErr := crypto.SealOpaque(raw); sErr == nil {
 					c.writeMu.Lock()
 					_ = sendMqttPublish(conn, c.topic, sealed, false)
-					// Clear retained host message from broker
-					if c.role == "HOST" {
-						_ = sendMqttPublish(conn, c.topic, []byte{}, true)
-					}
+					_ = sendMqttPublish(conn, c.topic, []byte{}, true)
 					c.writeMu.Unlock()
 					time.Sleep(30 * time.Millisecond)
 				}
@@ -775,25 +773,42 @@ func (c *NATCoordinator) processSignalingPayload(payload []byte) (shouldStopLoop
 		return false
 	}
 
-	if msg.Type == "disconnect" && msg.Role == "HOST" && c.role == "CLIENT" {
-		c.mu.Lock()
-		knownHost := c.knownHostSenderID
-		lastTS := c.knownHostLastTS
-		onHC := c.onHostClosed
-		running := c.running
-		c.mu.Unlock()
+	if msg.Type == "disconnect" {
+		if msg.Role == "HOST" && c.role == "CLIENT" {
+			c.mu.Lock()
+			knownHost := c.knownHostSenderID
+			lastTS := c.knownHostLastTS
+			onHC := c.onHostClosed
+			running := c.running
+			c.mu.Unlock()
 
-		// Only honor disconnect from the verified Host session ID (and not older than last announcement)
-		if (knownHost != "" && msg.SenderID != knownHost) || (lastTS > 0 && msg.Timestamp+5 < lastTS) {
-			return false
+			// Only honor disconnect from the verified Host session ID (and not older than last announcement)
+			if (knownHost != "" && msg.SenderID != knownHost) || (lastTS > 0 && msg.Timestamp+5 < lastTS) {
+				return false
+			}
+			if running && onHC != nil {
+				onHC()
+			}
+			return true
 		}
-		if running && onHC != nil {
-			onHC()
-		}
-		return true
+		return false
 	}
 
-	if msg.Type == "announce" && msg.Role == "HOST" && c.role == "CLIENT" {
+	if msg.Type != "announce" {
+		return false
+	}
+
+	// Strict role isolation in star topology:
+	// - Clients MUST ONLY discover the HOST (never register another CLIENT as a Host candidate!)
+	// - Host MUST ONLY punch UDP holes toward CLIENT peers.
+	if c.role == "CLIENT" && msg.Role != "HOST" {
+		return false
+	}
+	if c.role == "HOST" && msg.Role != "CLIENT" {
+		return false
+	}
+
+	if msg.Role == "HOST" && c.role == "CLIENT" {
 		c.mu.Lock()
 		if c.knownHostSenderID == "" || msg.Timestamp >= c.knownHostLastTS {
 			c.knownHostSenderID = msg.SenderID

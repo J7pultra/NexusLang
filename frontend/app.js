@@ -1165,6 +1165,15 @@ function createPlayerCardElement({ nickname, vpnIp, isHost, roleLabel, roleColor
   return card;
 }
 
+function formatPeerPing(peer) {
+  if (!peer) return '-- ms';
+  if (peer.status === 'reconnecting') return 'Reconect...';
+  if (peer.isHost && currentRole === 'HOST') return '0 ms';
+  if (typeof peer.pingMs !== 'number' || peer.pingMs < 0) return '-- ms';
+  if (peer.pingMs === 0) return '< 1 ms';
+  return `${peer.pingMs} ms`;
+}
+
 function onPeersUpdate(peers) {
   currentPeersData = Array.isArray(peers) ? peers : [];
   if (!Array.isArray(peers) || peers.length === 0) {
@@ -1203,7 +1212,7 @@ function onPeersUpdate(peers) {
       const card = playersListContainer.children[idx];
       if (card) {
         const pingEl = card.querySelector('.p-ping');
-        const pingText = (peer.status === 'reconnecting') ? 'Reconect...' : ((peer.isHost && currentRole === 'HOST') ? '0 ms' : (peer.pingMs > 0 ? `${peer.pingMs} ms` : '< 1 ms'));
+        const pingText = formatPeerPing(peer);
         if (pingEl && pingEl.innerText !== pingText) {
           pingEl.innerText = pingText;
         }
@@ -1219,7 +1228,7 @@ function onPeersUpdate(peers) {
   peers.forEach(peer => {
     const isHost = Boolean(peer.isHost);
     const isReconnecting = peer.status === 'reconnecting';
-    const pingText = isReconnecting ? 'Reconect...' : ((isHost && currentRole === 'HOST') ? '0 ms' : (peer.pingMs > 0 ? `${peer.pingMs} ms` : '< 1 ms'));
+    const pingText = formatPeerPing(peer);
 
     playersListContainer.appendChild(createPlayerCardElement({
       nickname: peer.nickname || 'Jugador',
@@ -1732,7 +1741,7 @@ async function openHardwareModal(targetVpnIp) {
 
   const pNick = targetPeer ? targetPeer.nickname : 'Jugador';
   const pIp = targetPeer ? targetPeer.vpnIp : targetVpnIp;
-  const pPing = (targetPeer && targetPeer.pingMs > 0) ? `${targetPeer.pingMs} ms` : '< 1 ms';
+  const pPing = formatPeerPing(targetPeer);
 
   if (nameEl) nameEl.innerText = `ESPECIFICACIONES: ${pNick.toUpperCase()}`;
   if (subEl) subEl.innerText = targetPeer?.isHost ? 'Equipo del Anfitrión de la Sala' : 'Equipo del Jugador Conectado';

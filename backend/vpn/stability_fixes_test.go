@@ -403,3 +403,235 @@ func TestFourNodeHighThroughputBurstStress(t *testing.T) {
 		}
 	}
 }
+
+// TestClientDisconnectNeverKicksOtherClientsAndRoleIsolation reproduces the production bug where:
+// 1) Client A discovered Client B via MQTT and got stuck reconnecting to Client B instead of Host.
+// 2) Client A clicking Disconnect sent CLIENT_LEFT to Client B and kicked Client B out of the room too.
+func TestClientDisconnectNeverKicksOtherClientsAndRoleIsolation(t *testing.T) {
+	const roomName = "SalaAislamiento"
+	const password = "passwordSegura999"
+
+	hostCrypto, _ := NewCryptoEngine(roomName, password)
+	clientACrypto, _ := NewCryptoEngine(roomName, password)
+	clientBCrypto, _ := NewCryptoEngine(roomName, password)
+
+	// 1. Signaling role isolation: Client B's NATCoordinator MUST ignore Client A's "CLIENT" announce
+	clientBDiscovered := 0
+	clientBCoord := NewNATCoordinator(roomName, password, "CLIENT", "Amigo", 51820, nil,
+		func(sender, role string, endpoints []EndpointCandidate) {
+			clientBDiscovered++
+		}, nil)
+	clientBCoord.SetCrypto(clientBCrypto)
+	clientBCoord.mu.Lock()
+	clientBCoord.running = true
+	clientBCoord.mu.Unlock()
+
+	clientAAnnounce, _ := json.Marshal(SignalingMessage{
+		Type:      "announce",
+		SenderID:  "client-a-sender",
+		Sender:    "Amiga",
+		Role:      "CLIENT",
+		Timestamp: time.Now().Unix(),
+		Endpoints: []EndpointCandidate{{Type: "lan", Addr: "192.168.1.99:55555"}},
+	})
+	sealedA, _ := clientACrypto.SealOpaque(clientAAnnounce)
+	clientBCoord.processSignalingPayload(sealedA)
+	if clientBDiscovered != 0 {
+		t.Fatalf("Client B NATCoordinator must ignore CLIENT announcements, got discovered=%d", clientBDiscovered)
+	}
+
+	// 2. VPNEngine role isolation: handlePeerEndpointsDiscovered on Client MUST ignore role="CLIENT"
+	hostConn, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	defer hostConn.Close()
+	hostAddr := hostConn.LocalAddr().(*net.UDPAddr)
+
+	clientAConn, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	defer clientAConn.Close()
+
+	clientBConn, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	defer clientBConn.Close()
+	clientBAddr := clientBConn.LocalAddr().(*net.UDPAddr)
+
+	host := NewVPNEngine(nil, nil)
+	host.config = Config{Role: RoleHost, RoomName: roomName, Nickname: "Huam", ListenPort: hostAddr.Port, Password: password}
+	host.state = string(StateConnected)
+	host.setLocalIP("10.8.0.1")
+	host.crypto = hostCrypto
+	host.udpConn = hostConn
+	go host.udpToWintunWorker()
+	defer close(host.stopChan)
+
+	var clientBKicked bool
+	var kickMu sync.Mutex
+	clientB := NewVPNEngine(nil, func(ev string, _ any) {
+		if ev == "host_disconnected" {
+			kickMu.Lock()
+			clientBKicked = true
+			kickMu.Unlock()
+		}
+	})
+	clientB.config = Config{Role: RoleClient, RoomName: roomName, Nickname: "Amigo", Password: password}
+	clientB.clientID = "cid-amigo"
+	clientB.state = string(StateConnecting)
+	clientB.crypto = clientBCrypto
+	clientB.udpConn = clientBConn
+	clientB.handlePeerEndpointsDiscovered("Amiga", "CLIENT", []EndpointCandidate{{Type: "lan", Addr: "127.0.0.1:59999"}})
+	clientB.peerMu.RLock()
+	candCountAfterClient := len(clientB.candidates)
+	clientB.peerMu.RUnlock()
+	if candCountAfterClient != 0 {
+		t.Fatalf("Client B registered another CLIENT as candidate (count=%d)", candCountAfterClient)
+	}
+
+	clientB.registerCandidate(hostAddr, "lan")
+	go clientB.udpToWintunWorker()
+	defer close(clientB.stopChan)
+	clientB.sendClientHandshake()
+
+	clientA := NewVPNEngine(nil, nil)
+	clientA.config = Config{Role: RoleClient, RoomName: roomName, Nickname: "Amiga", Password: password}
+	clientA.clientID = "cid-amiga"
+	clientA.state = string(StateConnecting)
+	clientA.crypto = clientACrypto
+	clientA.udpConn = clientAConn
+	clientA.registerCandidate(hostAddr, "lan")
+	go clientA.udpToWintunWorker()
+	clientA.sendClientHandshake()
+
+	// Wait for both clients to connect cleanly to Host (3 peers total)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if clientA.clientHandshakeAcked.Load() && clientB.clientHandshakeAcked.Load() && len(host.GetConnectedPeers()) == 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(host.GetConnectedPeers()) != 3 {
+		t.Fatalf("expected 3 connected peers on Host, got %d", len(host.GetConnectedPeers()))
+	}
+
+	// 3. Simulate an older/buggy Client A firing PacketTypeDisconnect("CLIENT_LEFT") AND spoofed "HOST_CLOSED" directly at Client B
+	_ = clientA.sendDirectNoErrCount(PacketTypeDisconnect, []byte("CLIENT_LEFT"), clientBAddr)
+	_ = clientA.sendDirectNoErrCount(PacketTypeDisconnect, []byte("HOST_CLOSED"), clientBAddr)
+	time.Sleep(150 * time.Millisecond)
+
+	kickMu.Lock()
+	wasKicked := clientBKicked
+	kickMu.Unlock()
+	if wasKicked || clientB.GetState() != string(StateConnected) {
+		t.Fatalf("Client B must NOT be kicked by Client A's disconnect packets (kicked=%v state=%s)", wasKicked, clientB.GetState())
+	}
+
+	// 4. Client A disconnects cleanly from Host -> Host removes ONLY Client A; Client B remains connected with 2 peers
+	clientA.Stop()
+	discDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(discDeadline) {
+		if len(host.GetConnectedPeers()) == 2 && len(clientB.GetConnectedPeers()) == 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := len(host.GetConnectedPeers()); got != 2 {
+		t.Fatalf("expected Host to retain 2 peers (Host + Amigo) after Amiga left, got %d", got)
+	}
+	if got := len(clientB.GetConnectedPeers()); got != 2 {
+		t.Fatalf("expected Amigo to still see 2 peers (Host + Amigo) after Amiga left, got %d", got)
+	}
+	if clientB.GetState() != string(StateConnected) {
+		t.Fatalf("expected Amigo to remain CONNECTED after Amiga disconnected, got %s", clientB.GetState())
+	}
+}
+
+// TestHostTracksAndBroadcastsRealPeerPing verifies that newly connected peers start unmeasured (PingMs == -1)
+// instead of falsely displaying "< 1 ms", and that sequenced 16-byte client heartbeats report real RTT
+// (both remote high-latency peers and sub-millisecond LAN peers) to the Host and via PacketTypePeerList.
+func TestHostTracksAndBroadcastsRealPeerPing(t *testing.T) {
+	const roomName = "SalaPingReal"
+	const password = "passwordPing123"
+
+	hostCrypto, _ := NewCryptoEngine(roomName, password)
+	clientCrypto, _ := NewCryptoEngine(roomName, password)
+
+	hostConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("host listen failed: %v", err)
+	}
+	defer hostConn.Close()
+	hostAddr := hostConn.LocalAddr().(*net.UDPAddr)
+
+	clientConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("client listen failed: %v", err)
+	}
+	defer clientConn.Close()
+
+	host := NewVPNEngine(nil, nil)
+	host.config = Config{Role: RoleHost, RoomName: roomName, Nickname: "Huam", Password: password}
+	host.state = string(StateConnected)
+	host.crypto = hostCrypto
+	host.udpConn = hostConn
+	go host.udpToWintunWorker()
+	defer close(host.stopChan)
+
+	client := NewVPNEngine(nil, nil)
+	client.config = Config{Role: RoleClient, RoomName: roomName, Nickname: "Terry", Password: password}
+	client.clientID = "cid-terry"
+	client.state = string(StateConnecting)
+	client.crypto = clientCrypto
+	client.udpConn = clientConn
+	client.registerCandidate(hostAddr, "lan")
+	go client.udpToWintunWorker()
+	defer close(client.stopChan)
+
+	client.sendClientHandshake()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if client.clientHandshakeAcked.Load() && len(host.GetConnectedPeers()) == 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	peers := host.GetConnectedPeers()
+	if len(peers) != 2 {
+		t.Fatalf("expected 2 peers on host, got %d", len(peers))
+	}
+	if peers[1].PingMs != -1 {
+		t.Fatalf("expected newly joined peer to start with PingMs=-1 (-- ms), got %d", peers[1].PingMs)
+	}
+
+	// Send 16-byte sequenced heartbeat carrying 94,600 us (~94 ms remote RTT)
+	var hb [16]byte
+	binary.LittleEndian.PutUint64(hb[0:8], uint64(time.Now().UnixNano()))
+	binary.LittleEndian.PutUint32(hb[8:12], 1)
+	binary.LittleEndian.PutUint32(hb[12:16], 94_600)
+	_ = client.broadcastTunnelPacket(PacketTypePing, hb[:])
+
+	pingDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(pingDeadline) {
+		if p := host.GetConnectedPeers(); len(p) == 2 && p[1].PingMs == 94 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := host.GetConnectedPeers()[1].PingMs; got != 94 {
+		t.Fatalf("expected host to record real remote ping 94 ms, got %d", got)
+	}
+
+	// Verify genuine sub-millisecond LAN peer (300 us) reports 0 ms (< 1 ms)
+	binary.LittleEndian.PutUint64(hb[0:8], uint64(time.Now().UnixNano()))
+	binary.LittleEndian.PutUint32(hb[8:12], 2)
+	binary.LittleEndian.PutUint32(hb[12:16], 300)
+	_ = client.broadcastTunnelPacket(PacketTypePing, hb[:])
+
+	lanDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(lanDeadline) {
+		if p := host.GetConnectedPeers(); len(p) == 2 && p[1].PingMs == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := host.GetConnectedPeers()[1].PingMs; got != 0 {
+		t.Fatalf("expected host to record sub-ms LAN ping 0 ms, got %d", got)
+	}
+}

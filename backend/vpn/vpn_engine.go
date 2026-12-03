@@ -163,6 +163,8 @@ type VPNEngine struct {
 	candidateAddrs       []*net.UDPAddr
 	candidates           []*endpointCandidate
 	clientHandshakeAcked atomic.Bool
+	hostSenderSalt       atomic.Uint32
+	hasHostSalt          atomic.Bool
 	clientPeers          []ConnectedPeer
 	peerMu               sync.RWMutex
 	lastRouteSwitchAt    time.Time
@@ -315,6 +317,8 @@ func (e *VPNEngine) Start(cfg Config) error {
 	e.hostDiscoveryMu.Unlock()
 	e.routeTypeVal.Store("")
 	e.clientHandshakeAcked.Store(false)
+	e.hostSenderSalt.Store(0)
+	e.hasHostSalt.Store(false)
 	e.hostUDPAddr = nil
 	e.lastHostPacket.Store(0)
 	e.lastUDPErrUnix.Store(0)
@@ -849,7 +853,14 @@ func (e *VPNEngine) recordCandidatePong(srcAddr *net.UDPAddr, rttUs int64, now t
 }
 
 // handlePeerEndpointsDiscovered handles signaling discovery to punch UDP holes and probe endpoints in parallel.
-func (e *VPNEngine) handlePeerEndpointsDiscovered(_ string, _ string, endpoints []EndpointCandidate) {
+func (e *VPNEngine) handlePeerEndpointsDiscovered(_ string, role string, endpoints []EndpointCandidate) {
+	// Strict role isolation: Clients only ever connect to HOST; Host only punches toward CLIENTs.
+	if e.config.Role == RoleClient && role != string(RoleHost) {
+		return
+	}
+	if e.config.Role == RoleHost && role != string(RoleClient) {
+		return
+	}
 	var prevHostIP string
 	if e.config.Role == RoleClient {
 		e.peerMu.RLock()
@@ -1014,11 +1025,23 @@ func (e *VPNEngine) controlPacketWorker(isHost bool) {
 				}
 
 			case PacketTypeHandshakeAck:
-				e.handleClientHandshakeAck(pkt.srcAddr, pkt.payload)
+				e.handleClientHandshakeAck(pkt.srcAddr, pkt.payload, pkt.senderSalt)
 
 			case PacketTypePeerList:
 				var peerList []ConnectedPeer
 				if json.Unmarshal(pkt.payload, &peerList) == nil {
+					hostStatus := "online"
+					if e.reconnectingSince.Load() > 0 {
+						hostStatus = "reconnecting"
+					}
+					hostPing := int64(-1)
+					if e.lastPongNano.Load() > 0 {
+						hostPing = e.pingMs.Load()
+					}
+					if len(peerList) > 0 && peerList[0].IsHost {
+						peerList[0].PingMs = hostPing
+						peerList[0].Status = hostStatus
+					}
 					e.peersMu.Lock()
 					e.clientPeers = peerList
 					e.peersMu.Unlock()
@@ -1028,15 +1051,31 @@ func (e *VPNEngine) controlPacketWorker(isHost bool) {
 				}
 
 			case PacketTypeDisconnect:
-				e.handleInboundDisconnectPacket(pkt.srcAddr, pkt.payload, isHost)
+				e.handleInboundDisconnectPacket(pkt.srcAddr, pkt.payload, pkt.senderSalt, isHost)
 			}
 		}
 	}
 }
 
-func (e *VPNEngine) handleInboundDisconnectPacket(srcAddr *net.UDPAddr, payload []byte, isHost bool) {
-	reason := string(payload)
+func (e *VPNEngine) handleInboundDisconnectPacket(srcAddr *net.UDPAddr, payload []byte, senderSalt uint32, isHost bool) {
+	reason := strings.TrimSpace(string(payload))
 	if !isHost {
+		// Clients MUST ONLY disconnect on an authentic "HOST_CLOSED" sent by the verified Host.
+		// Never allow a stray "CLIENT_LEFT" packet from another Client to kick this Client!
+		if reason != "HOST_CLOSED" {
+			return
+		}
+		if e.hasHostSalt.Load() && senderSalt != 0 && senderSalt != e.hostSenderSalt.Load() {
+			return
+		}
+		if !e.hasHostSalt.Load() && srcAddr != nil {
+			e.peerMu.RLock()
+			knownHost := e.hostUDPAddr
+			e.peerMu.RUnlock()
+			if knownHost != nil && knownHost.String() != srcAddr.String() {
+				return
+			}
+		}
 		e.log("WARN", "El anfitrión ha cerrado la sala (%s). Desconectando...", reason)
 		if e.eventFunc != nil {
 			e.eventFunc("host_disconnected", DisconnectEvent{
@@ -1052,26 +1091,54 @@ func (e *VPNEngine) handleInboundDisconnectPacket(srcAddr *net.UDPAddr, payload 
 	if srcAddr == nil {
 		return
 	}
+	clientID := ""
+	if strings.HasPrefix(reason, "CLIENT_LEFT:") {
+		clientID = strings.TrimSpace(strings.TrimPrefix(reason, "CLIENT_LEFT:"))
+	}
+
 	var oldSalt uint32
 	var hasSalt bool
-	e.peersMu.Lock()
-	ip, exists := e.peersByAddr[srcAddr.String()]
+	var removedIP string
 	peerNick := "Jugador"
-	if exists {
-		if peer, pExists := e.peersByIP[ip]; pExists {
-			peerNick = peer.Nickname
-			oldSalt = peer.LastSenderSalt
-			hasSalt = peer.HasSenderSalt
+	removed := false
+
+	e.peersMu.Lock()
+	var targetPeer *PeerSession
+	if clientID != "" {
+		for ip, peer := range e.peersByIP {
+			if peer != nil && peer.ClientID == clientID {
+				removedIP = ip
+				targetPeer = peer
+				break
+			}
 		}
-		if parsed := net.ParseIP(ip).To4(); parsed != nil && parsed[0] == 10 && parsed[1] == 8 && parsed[2] == 0 {
+	} else if ip, exists := e.peersByAddr[srcAddr.String()]; exists {
+		if peer, pExists := e.peersByIP[ip]; pExists && peer != nil {
+			// Verify senderSalt matches peer session so a stale NAT/stray packet cannot kick another peer
+			if !peer.HasSenderSalt || senderSalt == 0 || peer.LastSenderSalt == senderSalt {
+				removedIP = ip
+				targetPeer = peer
+			}
+		}
+	}
+
+	if targetPeer != nil && removedIP != "" {
+		peerNick = targetPeer.Nickname
+		oldSalt = targetPeer.LastSenderSalt
+		hasSalt = targetPeer.HasSenderSalt
+		if parsed := net.ParseIP(removedIP).To4(); parsed != nil && parsed[0] == 10 && parsed[1] == 8 && parsed[2] == 0 {
 			e.peerAddrByOctet[parsed[3]].Store(nil)
 		}
-		delete(e.peersByIP, ip)
+		if targetPeer.UDPAddr != nil {
+			delete(e.peersByAddr, targetPeer.UDPAddr.String())
+		}
 		delete(e.peersByAddr, srcAddr.String())
+		delete(e.peersByIP, removedIP)
+		removed = true
 	}
 	e.peersMu.Unlock()
 
-	if exists {
+	if removed {
 		if hasSalt && e.crypto != nil {
 			e.crypto.ResetReplayWindow(oldSalt)
 		}
@@ -1145,8 +1212,15 @@ func (e *VPNEngine) udpToWintunWorker() {
 			switch pType {
 			case PacketTypePing:
 				if len(payload) >= 12 && binary.LittleEndian.Uint32(payload[8:12]) > 0 {
-					// Sequenced active heartbeat ping: refresh LastSeen and allow anti-regression migration
-					e.touchOrMigratePeerByTraffic(srcAddr, senderSalt)
+					// Sequenced active heartbeat ping: refresh LastSeen, optional client-reported RTT, and anti-regression migration
+					reportedPingMs := int64(-1)
+					if len(payload) >= 16 {
+						reportedRTTUs := binary.LittleEndian.Uint32(payload[12:16])
+						if reportedRTTUs > 0 && reportedRTTUs < 5_000_000 {
+							reportedPingMs = int64(reportedRTTUs) / 1000
+						}
+					}
+					e.touchOrMigratePeerByTrafficWithPing(srcAddr, senderSalt, reportedPingMs)
 				} else {
 					// Candidate probe (seq == 0 / "PUNCH"): NEVER mutate peer.UDPAddr; only refresh if exact match
 					e.updatePeerLastSeen(srcAddr)
@@ -1157,14 +1231,20 @@ func (e *VPNEngine) udpToWintunWorker() {
 				e.updatePeerLastSeen(srcAddr)
 			}
 		} else {
-			e.peerMu.Lock()
-			if e.hostUDPAddr == nil && srcAddr != nil {
-				e.hostUDPAddr = srcAddr
-				e.routeTypeVal.Store(routeTypeForAddr(srcAddr))
+			// On Client, only trust Host-originated packet types for liveness/hostUDPAddr (never stray client pings/disconnects)
+			isHostPacketType := pType == PacketTypeHandshakeAck || pType == PacketTypePong ||
+				pType == PacketTypePeerList || pType == PacketTypeDiscovery || pType == PacketTypeData
+			fromPinnedHost := !e.hasHostSalt.Load() || senderSalt == 0 || senderSalt == e.hostSenderSalt.Load()
+			if isHostPacketType && fromPinnedHost {
+				e.peerMu.Lock()
+				if e.hostUDPAddr == nil && srcAddr != nil {
+					e.hostUDPAddr = srcAddr
+					e.routeTypeVal.Store(routeTypeForAddr(srcAddr))
+				}
+				e.peerMu.Unlock()
+				e.lastHostPacket.Store(time.Now().Unix())
+				e.markHostConnectionHealthy()
 			}
-			e.peerMu.Unlock()
-			e.lastHostPacket.Store(time.Now().Unix())
-			e.markHostConnectionHealthy()
 		}
 
 		switch pType {
@@ -1227,8 +1307,8 @@ func (e *VPNEngine) udpToWintunWorker() {
 			}
 
 		case PacketTypePing:
-			// Echo exact payload back to srcAddr in-place (zero allocation, never poisons peer route or error count)
-			if srcAddr != nil && e.crypto != nil {
+			// ONLY the Host echoes PacketTypePong so a Client can never be mistaken for the Host by another peer.
+			if isHost && srcAddr != nil && e.crypto != nil {
 				if encrypted, encErr := e.crypto.EncryptPacketTo(pongBuf, PacketTypePong, payload); encErr == nil {
 					pongBuf = encrypted[:0]
 					_, _ = conn.WriteToUDP(encrypted, srcAddr)
@@ -1459,11 +1539,16 @@ func (e *VPNEngine) handleHostHandshake(srcAddr *net.UDPAddr, payload []byte, se
 	}
 }
 
-func (e *VPNEngine) handleClientHandshakeAck(srcAddr *net.UDPAddr, payload []byte) {
+func (e *VPNEngine) handleClientHandshakeAck(srcAddr *net.UDPAddr, payload []byte, senderSalt uint32) {
 	assignedIP := strings.TrimSpace(string(payload))
 	if !isValidClientVPNIP(assignedIP) {
 		e.log("WARN", "HandshakeAck rechazado: IP asignada inválida (%q)", assignedIP)
 		return
+	}
+
+	if senderSalt != 0 {
+		e.hostSenderSalt.Store(senderSalt)
+		e.hasHostSalt.Store(true)
 	}
 
 	firstAck := e.clientHandshakeAcked.CompareAndSwap(false, true)
@@ -1782,6 +1867,7 @@ func (e *VPNEngine) assignOrUpdateClient(addr *net.UDPAddr, clientID string, nic
 		UDPAddr:     addr,
 		LastSeen:    now,
 		LastLANSeen: lastLAN,
+		PingMs:      -1,
 		Status:      "online",
 		Hardware:    hw,
 	}
@@ -1817,6 +1903,10 @@ func (e *VPNEngine) trackPeerSenderSalt(vpnIP string, senderSalt uint32) {
 // touchOrMigratePeerByTraffic updates LastSeen for authenticated active traffic (PacketTypeData or sequenced Ping)
 // and safely migrates peer.UDPAddr only when allowed by the anti-regression LAN->WAN rule.
 func (e *VPNEngine) touchOrMigratePeerByTraffic(addr *net.UDPAddr, senderSalt uint32) {
+	e.touchOrMigratePeerByTrafficWithPing(addr, senderSalt, -1)
+}
+
+func (e *VPNEngine) touchOrMigratePeerByTrafficWithPing(addr *net.UDPAddr, senderSalt uint32, reportedPingMs int64) {
 	if addr == nil {
 		return
 	}
@@ -1839,6 +1929,9 @@ func (e *VPNEngine) touchOrMigratePeerByTraffic(addr *net.UDPAddr, senderSalt ui
 
 	if targetPeer != nil {
 		e.maybeMigratePeerAddrLocked(targetPeer, addr, now)
+		if reportedPingMs >= 0 {
+			targetPeer.PingMs = reportedPingMs
+		}
 		if targetPeer.Status == "reconnecting" {
 			targetPeer.Status = "online"
 			recoveredNick = targetPeer.Nickname
@@ -2074,12 +2167,16 @@ func (e *VPNEngine) notifyClientPeers(assignedIP string) {
 	if e.reconnectingSince.Load() > 0 {
 		hostStatus = "reconnecting"
 	}
+	hostPing := int64(-1)
+	if e.lastPongNano.Load() > 0 {
+		hostPing = e.pingMs.Load()
+	}
 
 	e.peersMu.Lock()
 	var copied []ConnectedPeer
 	if len(e.clientPeers) > 2 {
 		if e.clientPeers[0].IsHost {
-			e.clientPeers[0].PingMs = e.pingMs.Load()
+			e.clientPeers[0].PingMs = hostPing
 			e.clientPeers[0].Status = hostStatus
 		}
 		copied = make([]ConnectedPeer, len(e.clientPeers))
@@ -2096,7 +2193,7 @@ func (e *VPNEngine) notifyClientPeers(assignedIP string) {
 				Nickname: hostNick,
 				VPNIP:    "10.8.0.1",
 				IsHost:   true,
-				PingMs:   e.pingMs.Load(),
+				PingMs:   hostPing,
 				Status:   hostStatus,
 				Hardware: hostHW,
 			},
@@ -2104,7 +2201,7 @@ func (e *VPNEngine) notifyClientPeers(assignedIP string) {
 				Nickname: e.config.Nickname,
 				VPNIP:    assignedIP,
 				IsHost:   false,
-				PingMs:   0,
+				PingMs:   hostPing,
 				Status:   "online",
 				Hardware: e.localHardware,
 			},
@@ -2175,19 +2272,23 @@ func (e *VPNEngine) GetConnectedPeers() []ConnectedPeer {
 		if e.reconnectingSince.Load() > 0 {
 			hostStatus = "reconnecting"
 		}
+		hostPing := int64(-1)
+		if e.lastPongNano.Load() > 0 {
+			hostPing = e.pingMs.Load()
+		}
 		if len(e.clientPeers) > 0 {
 			list := make([]ConnectedPeer, len(e.clientPeers))
 			copy(list, e.clientPeers)
 			if len(list) > 0 && list[0].IsHost {
-				list[0].PingMs = e.pingMs.Load()
+				list[0].PingMs = hostPing
 				list[0].Status = hostStatus
 			}
 			return list
 		}
 		if e.clientHandshakeAcked.Load() {
 			return []ConnectedPeer{
-				{Nickname: "Host", VPNIP: "10.8.0.1", IsHost: true, PingMs: e.pingMs.Load(), Status: hostStatus},
-				{Nickname: e.config.Nickname, VPNIP: e.getLocalIP(), IsHost: false, PingMs: 0, Status: "online"},
+				{Nickname: "Host", VPNIP: "10.8.0.1", IsHost: true, PingMs: hostPing, Status: hostStatus},
+				{Nickname: e.config.Nickname, VPNIP: e.getLocalIP(), IsHost: false, PingMs: hostPing, Status: "online"},
 			}
 		}
 		return []ConnectedPeer{}
@@ -2525,12 +2626,16 @@ func (e *VPNEngine) hostMaintenanceWorker() {
 			if changed {
 				e.notifyPeersUpdate()
 				e.broadcastPeerList()
-			} else if ticks%2 == 0 {
+			} else {
 				e.peersMu.RLock()
 				hasPeers := len(e.peersByIP) > 0
 				e.peersMu.RUnlock()
 				if hasPeers {
-					e.broadcastPeerList()
+					// Refresh local Host UI every 2s so per-peer real RTT updates smoothly in-place
+					e.notifyPeersUpdate()
+					if ticks%2 == 0 {
+						e.broadcastPeerList()
+					}
 				}
 			}
 		}
@@ -2542,7 +2647,7 @@ func (e *VPNEngine) clientPingWorker() {
 	ticker := time.NewTicker(300 * time.Millisecond)
 	defer ticker.Stop()
 
-	var buf [12]byte
+	var buf [16]byte
 	ticks := 0
 	const connectMaxWaitSec = 35
 	const reconnectMaxWaitSec = 60
@@ -2681,6 +2786,16 @@ func (e *VPNEngine) clientPingWorker() {
 
 			binary.LittleEndian.PutUint64(buf[0:8], uint64(now.UnixNano()))
 			binary.LittleEndian.PutUint32(buf[8:12], seq)
+			var reportedRTTUs uint32
+			if e.lastPongNano.Load() > 0 {
+				lastUs := e.lastRTTUs.Load()
+				if lastUs <= 0 {
+					reportedRTTUs = 1 // Measured sub-millisecond (< 1 ms)
+				} else if lastUs < 5_000_000 {
+					reportedRTTUs = uint32(lastUs)
+				}
+			}
+			binary.LittleEndian.PutUint32(buf[12:16], reportedRTTUs)
 			_ = e.broadcastTunnelPacket(PacketTypePing, buf[:])
 
 			// Stop probing alternate candidates while active link is healthy (prevents flapping and ICMP resets)
@@ -2822,9 +2937,11 @@ func (e *VPNEngine) Stop() {
 			e.peerMu.RLock()
 			hostAddr := e.hostUDPAddr
 			e.peerMu.RUnlock()
-			if hostAddr != nil && e.udpConn != nil {
+			// Only send CLIENT_LEFT if this client actually completed handshake with the Host
+			if e.clientHandshakeAcked.Load() && hostAddr != nil && e.udpConn != nil {
+				discPayload := []byte("CLIENT_LEFT:" + e.clientID)
 				for i := 0; i < 3; i++ {
-					_ = e.sendDirect(PacketTypeDisconnect, []byte("CLIENT_LEFT"), hostAddr)
+					_ = e.sendDirectNoErrCount(PacketTypeDisconnect, discPayload, hostAddr)
 					time.Sleep(10 * time.Millisecond)
 				}
 			}
